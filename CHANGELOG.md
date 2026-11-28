@@ -43,6 +43,9 @@
   window can't open the session database the first one holds, and a window whose session autosave keeps failing
   can't save its tabs either, so closing either window used to drop its unsaved tabs without a word. It now asks first,
   also when it is closed from the taskbar while minimized.
+- **Logs go to stderr, as CONTRIBUTING describes.** They went to stdout, so the capture commands in CONTRIBUTING
+  saved nothing. Workspace log lines now also include the underlying cause of an error, not only its outer
+  message.
 
 ### Updated
 - Bumped `egui`, `eframe` and `egui_kittest` from `0.34.3` to `0.36.2`. egui now shapes text with the font's
@@ -57,7 +60,7 @@
 - Bumped `anyhow`, `arboard`, `clap`, `encoding_rs`, `libc`, `regex`, `serde_json`, `trash`, `uuid` and
   `winresource` to their latest releases, and refreshed the rest of the lockfile. That moves `quick-xml` (Linux only)
   from `0.38.4` to `0.41.0`, which fixes RUSTSEC-2026-0194 and RUSTSEC-2026-0195.
-- The pinned Rust toolchain moved from `1.93.1` to `1.99`. egui 0.36 needs Rust 1.95 or newer.
+- The pinned Rust toolchain moved from `1.93.1` to `1.99.1`. egui 0.36 needs Rust 1.95 or newer.
 
 ## [3.2.3]
 
@@ -70,7 +73,7 @@
 
 ### Updated
 - Bumped `dark-light` from `2.0.0` to `3.0.0`.
-- Bumped `redb` from `4.2.0` to `4.3.0`.
+- Bumped `redb` from `4.1.0` to `4.2.0`.
 
 ## [3.2.2]
 - Forgot to bump the version in the previous release. So this is literally just a version bump. Sorry about that.

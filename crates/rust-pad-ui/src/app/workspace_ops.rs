@@ -93,7 +93,11 @@ fn try_watch_folder(watcher: &mut Option<WorkspaceWatcher>, folder_path: &Path) 
     if let Some(ref mut w) = watcher {
         if folder_path.is_dir() {
             if let Err(e) = w.watch(folder_path) {
-                tracing::warn!("Failed to watch {}: {e}", folder_path.display());
+                tracing::warn!(
+                    path = %folder_path.display(),
+                    error = %format!("{e:#}"),
+                    "Failed to watch folder"
+                );
             }
         }
     }
@@ -446,7 +450,7 @@ impl App {
         }
 
         if let Err(e) = store.set_active_workspace_id(Some(&entry.id)) {
-            tracing::warn!("Failed to set active workspace: {e}");
+            tracing::warn!(error = %format!("{e:#}"), "Failed to set active workspace");
         }
 
         self.activate_sidebar(
@@ -477,7 +481,7 @@ impl App {
         let entries = match store.list_workspaces() {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!("Failed to list workspaces: {e}");
+                tracing::warn!(error = %format!("{e:#}"), "Failed to list workspaces");
                 return;
             }
         };
@@ -488,7 +492,7 @@ impl App {
         };
 
         if let Err(e) = store.set_active_workspace_id(Some(&entry.id)) {
-            tracing::warn!("Failed to set active workspace: {e}");
+            tracing::warn!(error = %format!("{e:#}"), "Failed to set active workspace");
         }
 
         let (tree, watcher) =
@@ -506,7 +510,7 @@ impl App {
 
         if let Some(store) = &self.workspace_store {
             if let Err(e) = store.set_active_workspace_id(None) {
-                tracing::warn!("Failed to clear active workspace: {e}");
+                tracing::warn!(error = %format!("{e:#}"), "Failed to clear active workspace");
             }
         }
     }
@@ -615,7 +619,10 @@ impl App {
         if let Some(ws) = entries.iter_mut().find(|e| e.id == ws_id) {
             ws.folders.retain(|f| f != &folder_str);
             if let Err(e) = store.save_workspace(ws) {
-                tracing::warn!("Failed to save workspace after removing folder: {e}");
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "Failed to save workspace after removing folder"
+                );
             }
         }
     }
@@ -630,7 +637,7 @@ impl App {
         if let Some(ws) = entries.iter_mut().find(|e| e.id == id) {
             ws.name = new_name.to_string();
             if let Err(e) = store.save_workspace(ws) {
-                tracing::warn!("Failed to rename workspace: {e}");
+                tracing::warn!(error = %format!("{e:#}"), "Failed to rename workspace");
             }
         }
 
@@ -648,7 +655,7 @@ impl App {
 
         if let Some(store) = &self.workspace_store {
             if let Err(e) = store.delete_workspace(id) {
-                tracing::warn!("Failed to delete workspace: {e}");
+                tracing::warn!(error = %format!("{e:#}"), "Failed to delete workspace");
             }
         }
         self.invalidate_workspace_cache();
@@ -889,7 +896,10 @@ impl App {
             if let Some(ws) = entries.iter_mut().find(|e| e.id == ws_id) {
                 rewrite_folder_strings(&mut ws.folders, old_path, new_path);
                 if let Err(e) = store.save_workspace(ws) {
-                    tracing::warn!("Failed to persist workspace after folder rename: {e}");
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "Failed to persist workspace after folder rename"
+                    );
                 }
             }
         }
