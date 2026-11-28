@@ -50,14 +50,18 @@ pub fn resolve_data_dir() -> PathBuf {
 
 /// Generates a document ID for a file on disk.
 ///
-/// Uses a hash of the canonical path for stability across sessions.
+/// `path-` followed by the 64-bit FNV-1a of the canonical path's text, so
+/// the same file gets the same id in every session and build. A path that
+/// can't be canonicalized (a file that doesn't exist) is hashed as given, so
+/// `a/b` and `a\b` differ there. Paths that differ only in bytes that aren't
+/// valid Unicode share an id. The id is persisted as the key of the stored
+/// history: changing the hash or the prefix orphans every stored history.
 pub fn doc_id_for_path(path: &Path) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut hasher = DefaultHasher::new();
-    canonical.hash(&mut hasher);
-    format!("file-{:016x}", hasher.finish())
+    format!(
+        "path-{:016x}",
+        fnv1a_64([canonical.to_string_lossy().as_ref()])
+    )
 }
 
 /// 64-bit FNV-1a offset basis.
@@ -74,6 +78,13 @@ const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// changing the algorithm would make every stored history read as
 /// mismatched.
 pub fn content_fingerprint<'a>(chunks: impl IntoIterator<Item = &'a str>) -> u64 {
+    fnv1a_64(chunks)
+}
+
+/// 64-bit FNV-1a over the UTF-8 bytes of `chunks` in order. Both persisted
+/// formats in this module, the content fingerprint and the document id, are
+/// built on it.
+fn fnv1a_64<'a>(chunks: impl IntoIterator<Item = &'a str>) -> u64 {
     let mut hash = FNV1A_64_OFFSET_BASIS;
     for chunk in chunks {
         for &byte in chunk.as_bytes() {
@@ -120,7 +131,14 @@ mod tests {
         let id1 = doc_id_for_path(&path);
         let id2 = doc_id_for_path(&path);
         assert_eq!(id1, id2);
-        assert!(id1.starts_with("file-"));
+        assert!(id1.starts_with("path-"));
+    }
+
+    #[test]
+    fn doc_id_for_path_is_the_pinned_fnv1a_of_the_path_text() {
+        let id = doc_id_for_path(Path::new("rust-pad-no-such-dir/a.txt"));
+
+        assert_eq!(id, "path-d9920a8832d7c963");
     }
 
     #[test]

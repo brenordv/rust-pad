@@ -21,6 +21,9 @@
   Reload from Disk. Saved undo history now loads only for the exact text it was recorded against, and Reload from
   Disk clears undo and redo. Undo history saved by earlier versions can't be checked, so it is discarded the first
   time each file is opened.
+- **Saved undo history no longer depends on the Rust toolchain's internal hasher.** Each file's history was stored
+  under a key from Rust's `DefaultHasher`, whose output may change between Rust releases, so a rebuilt rust-pad
+  could stop finding a file's history. The key is now a fixed FNV-1a hash of the file's path.
 - **The workspace sidebar catches up when the file watcher misses changes.** When the operating system drops file
   events, for example while a large batch of files changes at once, the watcher now says so and the sidebar reloads
   every folder from disk, keeping expanded folders open. Before, that signal was ignored on Linux and never sent on
