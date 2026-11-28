@@ -6,6 +6,7 @@ mod auto_save;
 mod breadcrumb;
 pub(crate) mod chrome;
 mod clipboard;
+mod close_guard;
 mod confirm_dialog;
 mod context_menu;
 mod drag_drop;
@@ -273,6 +274,10 @@ pub struct App {
     /// When true, the "Close All" operation is in progress and should
     /// continue prompting for modified tabs after each dialog resolution.
     closing_all: bool,
+    /// Set once the user chose to close the window although its unsaved
+    /// tabs can't be kept. Never cleared: nothing sends `CancelClose` after
+    /// it is set.
+    close_confirmed: bool,
     /// Active tab drag-and-drop state (`None` when no drag is in progress).
     pub(crate) tab_drag: Option<tab_bar::TabDragState>,
     /// Per-pane tab scroll offsets (left/right pane).
@@ -356,6 +361,9 @@ pub(crate) enum DialogState {
     ConfirmClose(usize),
     /// The user requested a reload-from-disk on a modified document.
     ConfirmReload,
+    /// The window is closing with unsaved tabs that this window can't keep
+    /// for the next launch.
+    ConfirmCloseUnpersisted,
     /// A file exceeded the size limit; ask the user whether to open it anyway.
     ConfirmLargeFile {
         path: std::path::PathBuf,
@@ -659,6 +667,7 @@ impl App {
             editor_kbd_focus: false,
             prev_tab_count: 0,
             closing_all: false,
+            close_confirmed: false,
             tab_drag: None,
             pane_tab_scroll_offset: [0.0; 2],
             pane_tabs_overflow: [false; 2],
@@ -1264,6 +1273,7 @@ impl App {
     /// Shows all dialog windows.
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_confirm_close_dialog(ctx);
+        self.show_confirm_close_unpersisted(ctx);
         self.show_confirm_reload_dialog(ctx);
         self.show_confirm_large_file_dialog(ctx);
         self.show_confirm_large_copy_dialog(ctx);
@@ -1715,6 +1725,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.guard_unpersisted_close(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let pass_start = Instant::now();
         let ctx = ui.ctx().clone();
@@ -2288,6 +2302,7 @@ mod tests {
             editor_kbd_focus: false,
             prev_tab_count: 0,
             closing_all: false,
+            close_confirmed: false,
             tab_drag: None,
             pane_tab_scroll_offset: [0.0; 2],
             pane_tabs_overflow: [false; 2],

@@ -140,8 +140,16 @@ impl SessionStore {
     /// Creates the parent directory if it does not exist.
     pub fn open(path: &Path) -> Result<Self> {
         let db = open_or_create_db(path, "session")?;
+        Self::from_database(db)
+    }
 
-        // Create the tables if they don't exist yet.
+    /// Wraps an open database as a session store, creating the session
+    /// tables if they don't exist yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tables cannot be created.
+    pub fn from_database(db: Database) -> Result<Self> {
         let write_txn = db
             .begin_write()
             .context("Failed to begin initial session write transaction")?;

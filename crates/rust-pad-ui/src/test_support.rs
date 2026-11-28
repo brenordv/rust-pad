@@ -12,3 +12,16 @@ pub(crate) fn run_headless(
 ) {
     ctx.run_ui(raw, run_ui).drop_without_applying_deltas();
 }
+
+/// Runs one headless egui pass and returns its output with the texture
+/// uploads dropped, so the output can be read (viewport commands, platform
+/// output) and then dropped without a painter.
+pub(crate) fn run_headless_output(
+    ctx: &egui::Context,
+    raw: egui::RawInput,
+    run_ui: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(raw, run_ui);
+    output.textures_delta.clear();
+    output
+}
