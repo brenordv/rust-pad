@@ -27,7 +27,8 @@
 - **The workspace sidebar catches up when the file watcher misses changes.** When the operating system drops file
   events, for example while a large batch of files changes at once, the watcher now says so and the sidebar reloads
   every folder from disk, keeping expanded folders open. Before, that signal was ignored on Linux and never sent on
-  Windows, so the tree there could stay out of date until you used Reload from Disk.
+  Windows, so the tree there could stay out of date until you used Reload from Disk. The sidebar also reloads from
+  disk when more than 1,000 file changes arrive at once, instead of skipping the changes past the first 1,000.
 - **Help > Problems no longer overwrites older entries when the problem log can't be read at startup.** A failed
   read restarted the entry numbering at 1, so each new problem replaced an old one. The problem log now stays off
   for that session instead, and the Problems icon in the activity bar is dimmed while the log can't be read.

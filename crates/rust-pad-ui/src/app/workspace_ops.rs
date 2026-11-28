@@ -279,9 +279,20 @@ const SYMLINK_LOOP_DEPTH: usize = 64;
 
 /// Maximum filesystem events applied to the sidebar tree per frame.
 ///
-/// Bounds work per tick so a watcher event storm cannot starve the UI.
-/// Surplus events stay queued and are drained on subsequent ticks.
+/// Bounds work per tick so a watcher event storm cannot starve the UI: a
+/// larger drain is replaced by one rescan of the workspace from disk.
 const MAX_WATCHER_EVENTS_PER_TICK: usize = 1000;
+
+/// Returns `events` and `None` when there are at most `cap` of them;
+/// otherwise a single [`FsEvent::Rescan`] and the number of events it
+/// replaces.
+fn cap_watcher_events(events: Vec<FsEvent>, cap: usize) -> (Vec<FsEvent>, Option<usize>) {
+    if events.len() <= cap {
+        return (events, None);
+    }
+    let replaced = events.len();
+    (vec![FsEvent::Rescan], Some(replaced))
+}
 
 /// Minimum interval between overflow warnings in the log.
 const WATCHER_OVERFLOW_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1144,35 +1155,41 @@ impl App {
     }
 
     /// Polls filesystem events and applies them to the sidebar tree.
-    ///
-    /// Caps work to [`MAX_WATCHER_EVENTS_PER_TICK`] events per call to keep
-    /// the UI responsive during event storms (overlapping watchers,
-    /// large refactors). Excess events stay queued for the next tick.
     pub(crate) fn tick_workspace_watcher(&mut self) {
-        let mut events = self
+        let events = self
             .workspace_sidebar
             .watcher
             .as_ref()
             .map(|w| w.poll_events())
             .unwrap_or_default();
+        self.apply_watcher_events(events);
+    }
 
-        let overflowed = events.len() > MAX_WATCHER_EVENTS_PER_TICK;
-        if overflowed {
-            let dropped = events.len() - MAX_WATCHER_EVENTS_PER_TICK;
-            events.truncate(MAX_WATCHER_EVENTS_PER_TICK);
+    /// Applies one drain of watcher events to the sidebar tree.
+    ///
+    /// A drain of more than [`MAX_WATCHER_EVENTS_PER_TICK`] events, from an
+    /// event storm (overlapping watchers, large refactors), is replaced by
+    /// one rescan that reloads every root from disk, so the UI stays
+    /// responsive and no change is lost.
+    pub(crate) fn apply_watcher_events(&mut self, events: Vec<FsEvent>) {
+        let watcher_missed_events = events.contains(&FsEvent::Rescan);
+        let (events, replaced) = cap_watcher_events(events, MAX_WATCHER_EVENTS_PER_TICK);
+        if let Some(replaced) = replaced {
             let now = std::time::Instant::now();
             let should_log = self
                 .last_watcher_overflow_log
                 .is_none_or(|t| now.duration_since(t) > WATCHER_OVERFLOW_LOG_INTERVAL);
             if should_log {
                 tracing::warn!(
-                    "Watcher tick overflowed: {dropped} events dropped (cap={MAX_WATCHER_EVENTS_PER_TICK})"
+                    replaced,
+                    cap = MAX_WATCHER_EVENTS_PER_TICK,
+                    "Watcher tick overflowed; reloading the workspace from disk"
                 );
                 self.last_watcher_overflow_log = Some(now);
             }
         }
 
-        if events.contains(&FsEvent::Rescan) {
+        if watcher_missed_events {
             tracing::info!(
                 roots = self.workspace_sidebar.tree.len(),
                 "Filesystem watcher missed events; reloading workspace roots from disk"
@@ -1267,6 +1284,56 @@ impl App {
 mod tests {
     use super::super::tests::app_with_workspace;
     use super::*;
+
+    fn modified_events(path: &Path, count: usize) -> Vec<FsEvent> {
+        (0..count)
+            .map(|_| FsEvent::Modified(path.to_path_buf()))
+            .collect()
+    }
+
+    #[test]
+    fn cap_watcher_events_keeps_a_drain_at_or_under_the_cap() {
+        let path = Path::new("/project/a.txt");
+
+        let under = cap_watcher_events(modified_events(path, 2), 3);
+        let at = cap_watcher_events(modified_events(path, 3), 3);
+
+        assert_eq!(under, (modified_events(path, 2), None));
+        assert_eq!(at, (modified_events(path, 3), None));
+    }
+
+    #[test]
+    fn cap_watcher_events_replaces_a_drain_over_the_cap_with_one_rescan() {
+        let path = Path::new("/project/a.txt");
+
+        let capped = cap_watcher_events(modified_events(path, 4), 3);
+
+        assert_eq!(capped, (vec![FsEvent::Rescan], Some(4)));
+    }
+
+    #[test]
+    fn apply_watcher_events_over_the_cap_still_shows_the_last_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, "").unwrap();
+        let mut app = super::super::tests::test_app();
+        app.workspace_sidebar.tree = vec![crate::workspace::tree::FolderRoot {
+            path: dir.path().to_path_buf(),
+            entries: crate::workspace::scanner::scan_directory(dir.path(), false).unwrap(),
+            expanded: true,
+        }];
+        let added = dir.path().join("added.txt");
+        std::fs::write(&added, "").unwrap();
+        let mut events = modified_events(&existing, MAX_WATCHER_EVENTS_PER_TICK);
+        events.push(FsEvent::Created(added.clone()));
+
+        app.apply_watcher_events(events);
+
+        assert!(app.workspace_sidebar.tree[0]
+            .entries
+            .iter()
+            .any(|entry| entry.path == added));
+    }
 
     /// Serialises the gate tests that assert against the global problem-log
     /// singleton, so a concurrent test cannot shift the `records_since`
