@@ -19,6 +19,9 @@
   events, for example while a large batch of files changes at once, the watcher now says so and the sidebar reloads
   every folder from disk, keeping expanded folders open. Before, that signal was ignored on Linux and never sent on
   Windows, so the tree there could stay out of date until you used Reload from Disk.
+- **Help > Problems no longer overwrites older entries when the problem log can't be read at startup.** A failed
+  read restarted the entry numbering at 1, so each new problem replaced an old one. The problem log now stays off
+  for that session instead, and the Problems icon in the activity bar is dimmed while the log can't be read.
 
 ### Updated
 - Bumped `egui`, `eframe` and `egui_kittest` from `0.34.3` to `0.36.2`. egui now shapes text with the font's

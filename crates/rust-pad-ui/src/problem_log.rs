@@ -5,12 +5,16 @@
 //! module. When the store is unavailable (init failed or was never called),
 //! all operations degrade to no-ops.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rust_pad_config::problem_log::ProblemStore;
 
 /// Process-wide problem store singleton.
 static STORE: OnceLock<Arc<ProblemStore>> = OnceLock::new();
+
+/// Set while the store's unread count can't be read.
+static UNREAD_COUNT_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Initializes the global problem store.
 ///
@@ -31,7 +35,11 @@ pub fn init(portable: bool) {
             let _ = STORE.set(Arc::new(store));
         }
         Err(e) => {
-            tracing::warn!("Failed to open problem log store: {e}");
+            tracing::warn!(
+                path = %path.display(),
+                error = %format!("{e:#}"),
+                "Problem log unavailable; problems go to the log only"
+            );
         }
     }
 }
@@ -46,7 +54,7 @@ pub fn store() -> Option<&'static Arc<ProblemStore>> {
 pub fn log_problem(message: &str) {
     if let Some(s) = STORE.get() {
         if let Err(e) = s.add_entry(message) {
-            tracing::warn!("Failed to write problem log entry: {e}");
+            tracing::warn!(error = %format!("{e:#}"), "Failed to write problem log entry");
         }
     }
 }
@@ -72,9 +80,44 @@ pub fn info_problem(message: &str) {
 }
 
 /// Returns the number of unread problem entries (0 when the store is
-/// unavailable).
+/// unavailable or can't be read).
 pub fn unread_count() -> usize {
-    STORE.get().and_then(|s| s.unread_count().ok()).unwrap_or(0)
+    match STORE.get() {
+        Some(store) => unread_count_or_zero(store.unread_count(), &UNREAD_COUNT_WARNED),
+        None => 0,
+    }
+}
+
+/// Returns `true` when the problem store is missing or its unread count
+/// can't currently be read.
+pub fn is_degraded() -> bool {
+    STORE.get().is_none() || UNREAD_COUNT_WARNED.load(Ordering::Relaxed)
+}
+
+/// Returns the count in `result`, or 0 when it holds an error.
+///
+/// `warned` is set while reads fail: the first failure of a run is logged at
+/// warn level, and the first success after a run is logged at info level.
+fn unread_count_or_zero(result: anyhow::Result<usize>, warned: &AtomicBool) -> usize {
+    match result {
+        Ok(count) => {
+            if warned.swap(false, Ordering::Relaxed) {
+                tracing::info!("Problem log readable again");
+            }
+            count
+        }
+        // Best-effort: the count is display-only, so a failed read shows 0
+        // and sets `warned` instead of failing the caller.
+        Err(e) => {
+            if !warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "Problem log can't be read; showing 0 unread"
+                );
+            }
+            0
+        }
+    }
 }
 
 /// Returns the total number of records currently in the store. Used by
@@ -179,6 +222,27 @@ pub fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unread_count_or_zero_shows_zero_and_sets_the_flag_while_reads_fail() {
+        let warned = AtomicBool::new(false);
+
+        let first = unread_count_or_zero(Err(anyhow::anyhow!("read failed")), &warned);
+        let second = unread_count_or_zero(Err(anyhow::anyhow!("read failed")), &warned);
+
+        assert_eq!((first, second), (0, 0));
+        assert!(warned.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unread_count_or_zero_returns_the_count_and_clears_the_flag_on_success() {
+        let warned = AtomicBool::new(true);
+
+        let count = unread_count_or_zero(Ok(3), &warned);
+
+        assert_eq!(count, 3);
+        assert!(!warned.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn format_panic_payload_str() {

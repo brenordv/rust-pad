@@ -5,6 +5,8 @@ pub mod paths;
 pub mod permissions;
 pub mod problem_log;
 pub mod session;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_storage;
 pub mod theme;
 pub mod view_state;
 pub mod workspace;

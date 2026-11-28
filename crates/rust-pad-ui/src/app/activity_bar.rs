@@ -29,7 +29,7 @@ struct ActivityItem {
     active: bool,
     badge: Option<usize>,
     /// Renders dimmed with an explanatory tooltip instead of a dead badge
-    /// (used when the problem store failed to open).
+    /// (used while the problem log is missing or can't be read).
     degraded: bool,
 }
 
@@ -59,7 +59,7 @@ impl App {
                 action: ActivityAction::OpenProblems,
                 active: self.problems_open,
                 badge: (self.problems_unread > 0).then_some(self.problems_unread),
-                degraded: crate::problem_log::store().is_none(),
+                degraded: crate::problem_log::is_degraded(),
             },
         ];
 

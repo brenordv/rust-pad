@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 use bincode::Options;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, Range, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::operation::EditGroup;
 
@@ -60,6 +60,17 @@ fn doc_range(doc_id: &str) -> (String, String) {
     let start = format!("{doc_id}#");
     let end = format!("{doc_id}$");
     (start, end)
+}
+
+/// Collects the keys of the first `count` entries of `range`, in order.
+///
+/// Returns an error if any of those entries can't be read.
+fn oldest_keys(range: Range<'_, &'static str, &'static [u8]>, count: usize) -> Result<Vec<String>> {
+    range
+        .take(count)
+        .map(|entry| entry.map(|(key, _)| key.value().to_string()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("Failed to read history entry for eviction")
 }
 
 /// Persistence layer for undo/redo history backed by redb.
@@ -397,12 +408,10 @@ impl PersistenceLayer {
                 .context("Failed to open history table")?;
 
             let (start, end) = doc_range(doc_id);
-            let keys_to_remove: Vec<String> = table
+            let range = table
                 .range(start.as_str()..end.as_str())
-                .context("Failed to range query for eviction")?
-                .take(count)
-                .filter_map(|entry| entry.ok().map(|(k, _)| k.value().to_string()))
-                .collect();
+                .context("Failed to range query for eviction")?;
+            let keys_to_remove = oldest_keys(range, count)?;
 
             for key in &keys_to_remove {
                 table
@@ -589,6 +598,7 @@ impl PersistenceLayer {
 mod tests {
     use super::*;
     use crate::operation::{CursorSnapshot, EditOperation};
+    use rust_pad_config::test_storage::SharedMemoryStorage;
     use tempfile::TempDir;
 
     fn make_group(seq: u64, text: &str) -> EditGroup {
@@ -704,6 +714,31 @@ mod tests {
         let remaining = pl.read_groups(doc_id).expect("read");
         assert_eq!(remaining.len(), 7);
         assert_eq!(remaining[0].seq, 3);
+    }
+
+    #[test]
+    fn oldest_keys_fails_when_the_storage_read_fails() {
+        let storage = SharedMemoryStorage::new();
+        let db = storage.open_database().unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(HISTORY_TABLE).unwrap();
+            for seq in 0..5 {
+                table
+                    .insert(history_key("doc", seq).as_str(), &b"group"[..])
+                    .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        let table = txn.open_table(HISTORY_TABLE).unwrap();
+        let (start, end) = doc_range("doc");
+        let range = table.range(start.as_str()..end.as_str()).unwrap();
+
+        storage.fail_reads(true);
+        let result = oldest_keys(range, 3);
+
+        assert!(result.is_err());
     }
 
     #[test]

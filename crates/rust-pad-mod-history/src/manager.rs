@@ -245,8 +245,8 @@ impl UndoManager {
                         if !self.spill_failing {
                             tracing::warn!(
                                 doc_id = %self.doc_id,
-                                error = %e,
-                                "Failed to spill history to disk"
+                                error = %format!("{e:#}"),
+                                "Failed to spill or evict history"
                             );
                         }
                         self.spill_failing = true;
