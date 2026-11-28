@@ -138,7 +138,7 @@ pub(crate) fn rewrite_folder_strings(folders: &mut [String], old: &Path, new: &P
 /// Matching is component-wise, so `.../notes.md.bak` is not under
 /// `.../notes.md`. Equality is its own branch because joining an empty
 /// remainder would leave a trailing separator on `new`.
-fn rebased_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+pub(crate) fn rebased_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
     if path == old {
         return Some(new.to_path_buf());
     }
@@ -175,6 +175,38 @@ fn canonical_rename_pair(
     (base.join(old_name), base.join(new_name))
 }
 
+/// Reports a rename refused because the target couldn't be checked.
+fn refuse_unchecked_rename(new_path: &Path, error: &std::io::Error) {
+    crate::problem_log::warn_problem(&format!(
+        "Couldn't check whether '{}' is a different file; rename refused: {error}",
+        new_path.display()
+    ));
+}
+
+/// Whether a case-only rename of `old_path` took effect, from `took_effect`:
+/// whether the parent now lists the new name exactly. Some case-insensitive
+/// filesystems accept such a rename without changing anything; that, or a
+/// listing that fails, is reported and the rename is treated as not done.
+fn complete_case_only_rename(old_path: &Path, took_effect: std::io::Result<bool>) -> bool {
+    match took_effect {
+        Ok(true) => true,
+        Ok(false) => {
+            crate::problem_log::warn_problem(&format!(
+                "The filesystem kept '{}' under its old name",
+                old_path.display()
+            ));
+            false
+        }
+        Err(e) => {
+            crate::problem_log::warn_problem(&format!(
+                "Couldn't confirm that '{}' was renamed: {e}",
+                old_path.display()
+            ));
+            false
+        }
+    }
+}
+
 /// Scans a directory if it exists, returning an empty list on failure or non-directory paths.
 fn scan_dir_safe(folder_path: &Path, show_hidden: bool) -> Vec<TreeEntry> {
     if folder_path.is_dir() {
@@ -188,9 +220,11 @@ fn scan_dir_safe(folder_path: &Path, show_hidden: bool) -> Vec<TreeEntry> {
 /// safe to pass to `parent.join(name)` without enabling path traversal.
 ///
 /// Rejects: empty input, the special `.` / `..` segments, path separators
-/// (`/` and `\`), embedded NUL, absolute Unix paths, and Windows drive
-/// prefixes (`X:` form). Control characters (< 0x20) are also rejected
-/// to keep workspace tree labels well-formed.
+/// (`/` and `\`), embedded NUL, absolute Unix paths, and `:` anywhere, on
+/// every platform: Windows reserves `:` (a drive prefix, and `a:b` names the
+/// stream `b` of file `a`), so a shared workspace never carries a name
+/// Windows can't hold. Control characters (< 0x20) are also rejected to keep
+/// workspace tree labels well-formed.
 pub(crate) fn is_valid_simple_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false;
@@ -198,15 +232,8 @@ pub(crate) fn is_valid_simple_name(name: &str) -> bool {
     if name.starts_with('/') {
         return false;
     }
-    // Windows drive prefix like "C:" or "C:\\..."
-    let mut chars = name.chars();
-    if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
-        if first.is_ascii_alphabetic() && second == ':' {
-            return false;
-        }
-    }
     for c in name.chars() {
-        if c == '/' || c == '\\' || c == '\0' || (c as u32) < 0x20 {
+        if c == '/' || c == '\\' || c == ':' || c == '\0' || (c as u32) < 0x20 {
             return false;
         }
     }
@@ -701,10 +728,32 @@ impl App {
         };
         let new_path = parent.join(new_name);
 
-        if new_path.exists() {
-            crate::problem_log::warn_problem(&format!("'{}' already exists", new_path.display()));
-            return;
-        }
+        // On a case-insensitive filesystem a case-only rename finds the entry
+        // itself at `new_path`; it is allowed only when the filesystem says
+        // both names reach that one entry.
+        let case_only = match new_path.try_exists() {
+            Ok(false) => false,
+            Ok(true) => {
+                match super::case_rename::names_same_entry(parent, old_path, &new_path, new_name) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        crate::problem_log::warn_problem(&format!(
+                            "'{}' already exists",
+                            new_path.display()
+                        ));
+                        return;
+                    }
+                    Err(e) => {
+                        refuse_unchecked_rename(&new_path, &e);
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                refuse_unchecked_rename(&new_path, &e);
+                return;
+            }
+        };
 
         // A tab holds whichever spelling opened it: tree rows give the raw
         // path, while Recent Files and Find in Folder give the canonical one.
@@ -727,11 +776,23 @@ impl App {
             ));
             return;
         }
+        if case_only
+            && !complete_case_only_rename(
+                old_path,
+                super::case_rename::lists_exact_name(parent, new_name),
+            )
+        {
+            return;
+        }
 
         let tabs_retargeted =
             self.retarget_open_documents((old_path, &new_path), (&canonical_old, &canonical_new));
+        let recent_retargeted = self
+            .recent_files
+            .retarget((old_path, &new_path), (&canonical_old, &canonical_new));
         tracing::info!(
             tabs_retargeted,
+            recent_retargeted,
             old = %old_path.display(),
             new = %new_path.display(),
             "Workspace entry renamed",
@@ -2196,6 +2257,14 @@ mod tests {
     }
 
     #[test]
+    fn is_valid_simple_name_rejects_a_colon_anywhere() {
+        assert!(!is_valid_simple_name("notes:v2"));
+        assert!(!is_valid_simple_name("a:b"));
+        assert!(!is_valid_simple_name("notes:"));
+        assert!(!is_valid_simple_name("a::$DATA"));
+    }
+
+    #[test]
     fn test_is_valid_simple_name_rejects_control_chars() {
         assert!(!is_valid_simple_name("foo\0bar"));
         assert!(!is_valid_simple_name("foo\nbar"));
@@ -3042,6 +3111,119 @@ mod tests {
             std::fs::read_to_string(folder.path().join("ideas.md")).unwrap(),
             "edited original",
         );
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn case_insensitive(dir: &Path) -> bool {
+        std::fs::write(dir.join("probe"), b"").unwrap();
+        let insensitive = dir.join("PROBE").exists();
+        std::fs::remove_file(dir.join("probe")).unwrap();
+        insensitive
+    }
+
+    #[test]
+    fn rename_entry_changes_only_the_case_and_the_tab_follows() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        app.tabs.open_file(&old).unwrap();
+
+        app.rename_entry_in_workspace(&old, "Notes.md");
+
+        assert_eq!(dir_names(folder.path()), vec!["Notes.md".to_string()]);
+        assert_eq!(app.tabs.active_doc().title, "Notes.md");
+    }
+
+    #[test]
+    fn rename_entry_onto_a_name_another_entry_holds_is_refused() {
+        let (mut app, _store, folder, notes) = app_with_workspace_file("notes.md");
+        let (source, holder) = if case_insensitive(folder.path()) {
+            (folder.path().join("bar.md"), notes.clone())
+        } else {
+            (notes.clone(), folder.path().join("Notes.md"))
+        };
+        std::fs::write(&source, "source").unwrap();
+        std::fs::write(&holder, "holder").unwrap();
+
+        app.rename_entry_in_workspace(&source, "Notes.md");
+
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "source");
+        assert_eq!(std::fs::read_to_string(&holder).unwrap(), "holder");
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn rename_entry_refuses_when_the_existing_target_cant_be_compared() {
+        let (mut app, _store, folder, notes) = app_with_workspace_file("notes.md");
+        let missing = folder.path().join("gone.md");
+        assert!(case_insensitive(folder.path()));
+
+        assert_emits_problem_code("Couldn't check", || {
+            app.rename_entry_in_workspace(&missing, "NOTES.md");
+        });
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_entry_refuses_a_name_windows_cant_check() {
+        let (mut app, _store, _folder, notes) = app_with_workspace_file("notes.md");
+
+        assert_emits_problem_code("Couldn't check", || {
+            app.rename_entry_in_workspace(&notes, "what?.md");
+        });
+        assert!(notes.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_entry_refuses_when_the_target_cant_be_stat_ed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode<'a>(&'a Path);
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let (mut app, _store, folder, notes) = app_with_workspace_file("notes.md");
+        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _restore = RestoreMode(folder.path());
+        assert!(folder.path().join("ideas.md").try_exists().is_err());
+
+        assert_emits_problem_code("Couldn't check", || {
+            app.rename_entry_in_workspace(&notes, "ideas.md");
+        });
+    }
+
+    #[test]
+    fn rename_entry_moves_its_recent_files_entry() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        app.recent_files.track(&old);
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+
+        let expected = std::fs::canonicalize(folder.path().join("ideas.md")).unwrap();
+        assert_eq!(app.recent_files.files, vec![expected]);
+    }
+
+    #[test]
+    fn complete_case_only_rename_reports_a_rename_that_didnt_happen() {
+        let old = Path::new("/w/notes.md");
+
+        assert!(complete_case_only_rename(old, Ok(true)));
+        assert!(!complete_case_only_rename(old, Ok(false)));
+        assert!(!complete_case_only_rename(
+            old,
+            Err(std::io::Error::other("listing failed"))
+        ));
     }
 
     #[test]

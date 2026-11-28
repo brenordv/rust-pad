@@ -263,6 +263,11 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_rejects_a_pasted_name_with_a_colon() {
+        assert_eq!(sanitize_clipboard_for_filename("notes:v2"), None);
+    }
+
+    #[test]
     fn sanitize_rejects_empty_after_strip() {
         assert_eq!(sanitize_clipboard_for_filename(""), None);
         assert_eq!(sanitize_clipboard_for_filename("\r\n"), None);

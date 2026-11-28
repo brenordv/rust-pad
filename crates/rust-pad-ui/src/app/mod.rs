@@ -4,6 +4,7 @@ mod about_dialog;
 mod activity_bar;
 mod auto_save;
 mod breadcrumb;
+mod case_rename;
 pub(crate) mod chrome;
 mod clipboard;
 mod close_guard;

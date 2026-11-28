@@ -14,6 +14,13 @@
   to the renamed one. Open tabs now follow a sidebar rename, including files inside a renamed folder, and the tab
   title shows the new name. Renaming onto the name of a tab whose file was deleted from disk is refused until
   that tab is closed, so two tabs can't end up saving to the same file.
+- **The workspace sidebar can rename a file by changing only its case.** On Windows and macOS, renaming
+  `notes.md` to `Notes.md` was refused as "already exists". It now works when the filesystem confirms both names
+  reach the same file; a rename onto a different file is still refused. Recent Files also follows a sidebar
+  rename instead of keeping the old path.
+- **Names containing `:` are refused in the workspace sidebar on every platform.** Windows reads `notes:v2` as a
+  hidden stream of `notes` rather than a new file, so such names are now rejected on Linux and macOS too, keeping
+  a shared workspace usable on Windows.
 - **Undo no longer applies edits that belong to a different version of a file.** The undo history rust-pad keeps
   between sessions was matched to files by path alone, so `Ctrl+Z` could insert or delete text that was never in
   the file on screen. That happened after renaming a file (or using Save As) and then creating a new file under the
