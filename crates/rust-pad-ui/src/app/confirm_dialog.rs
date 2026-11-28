@@ -144,6 +144,7 @@ pub(crate) fn render_choice_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     #[test]
     fn step_choice_clamps_without_wrap() {
@@ -183,7 +184,7 @@ mod tests {
         };
         let theme = ChromeTheme::default();
         let mut out = None;
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(ctx, raw, |ui| {
             out = render_choice_row(ui, labels, focus, &theme);
         });
         out

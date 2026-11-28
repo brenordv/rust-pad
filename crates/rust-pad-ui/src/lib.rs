@@ -5,6 +5,8 @@ pub mod icons;
 pub mod io_worker;
 pub mod problem_log;
 mod tabs;
+#[cfg(test)]
+mod test_support;
 mod text_sanitize;
 pub mod workspace;
 

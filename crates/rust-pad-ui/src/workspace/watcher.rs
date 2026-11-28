@@ -2,13 +2,16 @@
 ///
 /// Wraps the `notify` crate to provide debounced filesystem events
 /// that the sidebar can use to update the tree incrementally.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{new_debouncer, DebounceEventResult, DebouncedEventKind, Debouncer};
+use notify_debouncer_mini::{
+    new_debouncer, DebounceEventResult, DebouncedEventBatch, DebouncedEventKind, Debouncer,
+};
 
 /// A filesystem event relevant to the workspace sidebar.
 ///
@@ -29,6 +32,9 @@ pub enum FsEvent {
     Removed(PathBuf),
     /// A file or directory was modified, or a new path was detected by the watcher.
     Modified(PathBuf),
+    /// The watcher missed events, so every watched root must be re-read from
+    /// disk. It carries no path because it applies to the whole watcher.
+    Rescan,
 }
 
 /// Watches workspace directories for filesystem changes.
@@ -65,6 +71,63 @@ fn classify_debounced_event(event: notify_debouncer_mini::DebouncedEvent) -> Opt
     }
 }
 
+/// Turns one debouncer notification into workspace filesystem events.
+///
+/// Path changes are classified one by one, and a rescan notification becomes
+/// a single [`FsEvent::Rescan`].
+///
+/// # Errors
+///
+/// Returns the watch error the debouncer reported, or an error naming a
+/// notification kind this version does not recognize.
+fn events_from_debounce_result(result: DebounceEventResult) -> Result<Vec<FsEvent>> {
+    match result {
+        Ok(DebouncedEventBatch::Events(events)) => Ok(events
+            .into_iter()
+            .filter_map(classify_debounced_event)
+            .collect()),
+        Ok(DebouncedEventBatch::Rescan) => Ok(vec![FsEvent::Rescan]),
+        Ok(other) => Err(anyhow!(
+            "Unrecognized filesystem watcher notification: {other:?}"
+        )),
+        Err(e) => Err(e).context("Filesystem watch error"),
+    }
+}
+
+/// Sends each event on `tx` in order, stopping at the first failed send.
+///
+/// A send fails only once the receiver is dropped, so the remaining events
+/// have no reader.
+fn forward_events(events: Vec<FsEvent>, tx: &Sender<FsEvent>) {
+    for event in events {
+        if tx.send(event).is_err() {
+            return;
+        }
+    }
+}
+
+/// Drains every pending event without blocking.
+///
+/// Duplicate events for the same `(kind, path)` pair are coalesced into one.
+/// With overlapping workspace roots a recursive watcher may emit the same
+/// notification multiple times; deduplication bounds the per-tick work
+/// amplification at N=1. When the drain holds an [`FsEvent::Rescan`], only
+/// that event is returned: a rescan supersedes every path change queued with
+/// it.
+fn drain_events(receiver: &Receiver<FsEvent>) -> Vec<FsEvent> {
+    let mut events = Vec::new();
+    let mut seen: HashSet<FsEvent> = HashSet::new();
+    while let Ok(event) = receiver.try_recv() {
+        if seen.insert(event.clone()) {
+            events.push(event);
+        }
+    }
+    if seen.contains(&FsEvent::Rescan) {
+        return vec![FsEvent::Rescan];
+    }
+    events
+}
+
 impl WorkspaceWatcher {
     /// Creates a new workspace watcher with 500ms debounce.
     pub fn new() -> Result<Self> {
@@ -72,17 +135,14 @@ impl WorkspaceWatcher {
 
         let debouncer = new_debouncer(
             Duration::from_millis(500),
-            move |result: DebounceEventResult| match result {
-                Ok(events) => {
-                    for event in events {
-                        if let Some(fs_event) = classify_debounced_event(event) {
-                            let _ = tx.send(fs_event);
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Filesystem watch error: {e}");
-                }
+            move |result: DebounceEventResult| match events_from_debounce_result(result) {
+                Ok(events) => forward_events(events, &tx),
+                // The debouncer owns this callback and its thread, so a failure
+                // can only be reported here.
+                Err(e) => tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "Filesystem watcher notification dropped"
+                ),
             },
         )
         .context("Failed to create filesystem debouncer")?;
@@ -109,21 +169,10 @@ impl WorkspaceWatcher {
             .with_context(|| format!("Failed to unwatch directory: {}", path.display()))
     }
 
-    /// Non-blocking drain of all pending filesystem events.
-    ///
-    /// Duplicate events for the same `(kind, path)` pair within a single
-    /// drain are coalesced into one. With overlapping workspace roots a
-    /// recursive watcher may emit the same notification multiple times;
-    /// deduplication bounds the per-tick work amplification at N=1.
+    /// Non-blocking drain of all pending filesystem events, deduplicated and
+    /// collapsed to a lone [`FsEvent::Rescan`] when one is pending.
     pub fn poll_events(&self) -> Vec<FsEvent> {
-        let mut events = Vec::new();
-        let mut seen: std::collections::HashSet<FsEvent> = std::collections::HashSet::new();
-        while let Ok(event) = self.receiver.try_recv() {
-            if seen.insert(event.clone()) {
-                events.push(event);
-            }
-        }
-        events
+        drain_events(&self.receiver)
     }
 }
 
@@ -351,6 +400,94 @@ mod tests {
         assert!(
             has_removed,
             "Should receive Removed event after file deletion, got: {events:?}"
+        );
+    }
+
+    #[test]
+    fn rescan_notification_becomes_a_single_rescan_event() {
+        let events =
+            events_from_debounce_result(Ok(DebouncedEventBatch::Rescan)).expect("rescan converts");
+
+        assert_eq!(events, vec![FsEvent::Rescan]);
+    }
+
+    #[test]
+    fn event_batch_is_classified_per_path() {
+        let dir = TempDir::new().expect("create temp dir");
+        let present = dir.path().join("present.txt");
+        std::fs::write(&present, "data").expect("write");
+        let missing = dir.path().join("missing.txt");
+        let batch = DebouncedEventBatch::Events(vec![
+            notify_debouncer_mini::DebouncedEvent {
+                path: present.clone(),
+                kind: DebouncedEventKind::Any,
+            },
+            notify_debouncer_mini::DebouncedEvent {
+                path: missing.clone(),
+                kind: DebouncedEventKind::AnyContinuous,
+            },
+        ]);
+
+        let events = events_from_debounce_result(Ok(batch)).expect("batch converts");
+
+        assert_eq!(
+            events,
+            vec![FsEvent::Modified(present), FsEvent::Removed(missing)]
+        );
+    }
+
+    #[test]
+    fn watch_error_is_returned_with_its_cause() {
+        let err = events_from_debounce_result(Err(notify::Error::generic("watch failed")))
+            .expect_err("watch error surfaces");
+
+        let message = format!("{err:#}");
+        assert!(message.starts_with("Filesystem watch error"), "{message}");
+        assert!(message.contains("watch failed"), "{message}");
+    }
+
+    #[test]
+    fn drain_returns_only_rescan_when_one_is_pending() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(FsEvent::Modified(PathBuf::from("/a")))
+            .expect("send");
+        tx.send(FsEvent::Rescan).expect("send");
+        tx.send(FsEvent::Removed(PathBuf::from("/b")))
+            .expect("send");
+
+        assert_eq!(drain_events(&rx), vec![FsEvent::Rescan]);
+    }
+
+    #[test]
+    fn drain_without_rescan_keeps_distinct_events_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let modified = FsEvent::Modified(PathBuf::from("/a"));
+        let removed = FsEvent::Removed(PathBuf::from("/b"));
+        tx.send(modified.clone()).expect("send");
+        tx.send(modified.clone()).expect("send");
+        tx.send(removed.clone()).expect("send");
+
+        assert_eq!(drain_events(&rx), vec![modified, removed]);
+    }
+
+    #[test]
+    fn forwarded_events_reach_the_receiver_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let events = vec![FsEvent::Removed(PathBuf::from("/a")), FsEvent::Rescan];
+
+        forward_events(events.clone(), &tx);
+
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), events);
+    }
+
+    #[test]
+    fn forwarding_to_a_dropped_receiver_returns_without_panicking() {
+        let (tx, rx) = mpsc::channel::<FsEvent>();
+        drop(rx);
+
+        forward_events(
+            vec![FsEvent::Rescan, FsEvent::Modified(PathBuf::from("/a"))],
+            &tx,
         );
     }
 }

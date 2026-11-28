@@ -1762,7 +1762,7 @@ impl eframe::App for App {
                     .fill(self.theme_ctrl.chrome.chrome_bg)
                     .inner_margin(egui::Margin::symmetric(8, 4)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 self.show_menu_bar(ui, &ctx);
             });
 
@@ -1773,7 +1773,7 @@ impl eframe::App for App {
                     .fill(self.theme_ctrl.chrome.status_bg)
                     .inner_margin(egui::Margin::symmetric(8, 0)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 self.show_status_bar(ui);
             });
 
@@ -1796,7 +1796,7 @@ impl eframe::App for App {
             .exact_size(self.theme_ctrl.metrics.activity_bar_width)
             .resizable(false)
             .frame(egui::Frame::new().fill(self.theme_ctrl.chrome.activity_bg))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let rect = ui.max_rect();
                 let border = self.theme_ctrl.chrome.border;
                 ui.painter().line_segment(
@@ -1820,7 +1820,7 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(width)
                 .size_range(150.0..=500.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     self.workspace_sidebar.show(ui, &chrome_theme, &metrics)
                 })
                 .inner
@@ -1840,7 +1840,7 @@ impl eframe::App for App {
         self.editor_kbd_focus = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.theme_ctrl.theme.bg_color))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 if self.is_split() {
                     // Split-pane render path. Each pane renders its own
                     // tab strip + editor. Routing to the focused pane is
@@ -1856,7 +1856,7 @@ impl eframe::App for App {
                 egui::Panel::top("tab_bar")
                     .exact_size(crate::app::resolved_theme::TAB_STRIP_HEIGHT)
                     .frame(egui::Frame::new().fill(self.theme_ctrl.chrome.chrome_bg))
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         self.show_tab_bar(ui);
                     });
 
@@ -1868,7 +1868,7 @@ impl eframe::App for App {
                                 .fill(self.theme_ctrl.theme.bg_color)
                                 .inner_margin(egui::Margin::symmetric(10, 0)),
                         )
-                        .show_inside(ui, |ui| {
+                        .show(ui, |ui| {
                             self.show_breadcrumb_strip(ui);
                         });
                 }
@@ -2174,6 +2174,7 @@ mod tests {
     use super::*;
     use crate::dialogs::{FindReplaceAction, SearchScope};
     use crate::editor::{EditorTheme, SyntaxHighlighter};
+    use crate::test_support::run_headless;
     use egui::Color32;
     use rust_pad_config::RecentFilesCleanup;
     use rust_pad_core::encoding::{LineEnding, TextEncoding};
@@ -2413,7 +2414,7 @@ mod tests {
         info.maximized = Some(false);
         mutate(info);
         let mut f = Some(f);
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(&ctx, raw, |ui| {
             if let Some(f) = f.take() {
                 f(app, ui.ctx());
             }

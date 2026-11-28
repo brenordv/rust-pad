@@ -1923,6 +1923,7 @@ impl<'a> EditorWidget<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     // ── line_content_string ─────────────────────────────────────────
 
@@ -2271,7 +2272,7 @@ mod tests {
     #[test]
     fn compute_layout_line_height_follows_theme_factor() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        run_headless(&ctx, egui::RawInput::default(), |ui| {
             for factor in [1.4_f32, 1.55, 1.62] {
                 let mut doc = Document {
                     buffer: "hello\n".into(),
@@ -2298,7 +2299,7 @@ mod tests {
     #[test]
     fn text_top_offset_centers_glyph_row() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        run_headless(&ctx, egui::RawInput::default(), |ui| {
             let painter = ui.painter();
             let font_id = FontId::monospace(14.0);
             let row_height = painter.fonts_mut(|f| f.row_height(&font_id));
@@ -2816,7 +2817,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(ctx, raw, |ui| {
             let mut widget = EditorWidget::new(doc, theme, None);
             widget.auto_focus = false;
             widget.word_wrap = word_wrap;
@@ -2855,7 +2856,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            run_headless(ctx, raw, |ui| {
                 let mut widget = EditorWidget::new(doc, &theme, None);
                 widget.auto_focus = auto_focus;
                 let _ = widget.show(ui);

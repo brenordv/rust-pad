@@ -198,8 +198,9 @@ impl SessionStore {
             let stale: Vec<String> = content_table
                 .iter()
                 .context("Failed to iterate session_content")?
-                .filter_map(|entry| entry.ok().map(|(k, _)| k.value().to_string()))
-                .collect();
+                .map(|entry| entry.map(|(k, _)| k.value().to_string()))
+                .collect::<std::result::Result<_, _>>()
+                .context("Failed to read session_content entry")?;
             for key in &stale {
                 content_table
                     .remove(key.as_str())

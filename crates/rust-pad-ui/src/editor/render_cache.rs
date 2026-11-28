@@ -182,6 +182,7 @@ pub(crate) fn hash_str(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     // ── hash_str ───────────────────────────────────────────────────
 
@@ -235,7 +236,7 @@ mod tests {
     fn test_galley() -> Arc<Galley> {
         let ctx = egui::Context::default();
         // Must call run() once to initialize fonts
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        run_headless(&ctx, egui::RawInput::default(), |_| {});
         ctx.fonts_mut(|fonts| {
             let job = egui::text::LayoutJob::simple_singleline(
                 "test".to_string(),

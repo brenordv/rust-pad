@@ -1628,6 +1628,7 @@ fn file_icon(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     #[test]
     fn test_inline_entry_outcome_variants_distinct() {
@@ -2305,7 +2306,7 @@ mod tests {
         let mut chevron_clicked = false;
         let mut row_clicked = false;
         let mut frame = |events: Vec<egui::Event>| {
-            let _ = ctx.run_ui(row_input(events), |ui| {
+            run_headless(&ctx, row_input(events), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let spec = TreeRowSpec {
                     depth: 0,
@@ -2383,7 +2384,7 @@ mod tests {
         register_semibold_alias(&ctx);
         let (chrome_theme, metrics) = test_chrome_and_metrics();
         let frame = |events: Vec<egui::Event>, sidebar: &mut WorkspaceSidebar| {
-            let _ = ctx.run_ui(row_input(events), |ui| {
+            run_headless(&ctx, row_input(events), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let mut action = SidebarAction::None;
                 sidebar.render_tree(ui, &chrome_theme, &metrics, &mut action);
@@ -2445,10 +2446,10 @@ mod tests {
         register_semibold_alias(&ctx);
         let (chrome_theme, metrics) = test_chrome_and_metrics();
         let mut content_width = 0.0f32;
-        let _ = ctx.run_ui(row_input(Vec::new()), |ui| {
+        run_headless(&ctx, row_input(Vec::new()), |ui| {
             egui::Panel::left("test_sidebar")
                 .default_size(248.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     sidebar.show(ui, &chrome_theme, &metrics);
                     content_width = ui.min_rect().width();
                 });
@@ -2813,7 +2814,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         let mut out = None;
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(&ctx, raw, |ui| {
             out = sidebar.handle_tree_kbd_nav(ui.ctx());
         });
         out

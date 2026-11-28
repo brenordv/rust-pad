@@ -1,0 +1,14 @@
+//! Helpers shared by the crate's headless egui tests.
+
+/// Runs one headless egui pass and discards its output.
+///
+/// In debug builds egui asserts that a pass's texture uploads were applied
+/// before its output is dropped. A headless test has no painter to apply
+/// them, so they are dropped on purpose.
+pub(crate) fn run_headless(
+    ctx: &egui::Context,
+    raw: egui::RawInput,
+    run_ui: impl FnMut(&mut egui::Ui),
+) {
+    ctx.run_ui(raw, run_ui).drop_without_applying_deltas();
+}

@@ -198,6 +198,9 @@ pub fn reconcile_tree_recursive(
 /// plain insert would find the directory already present and drop the newly
 /// created children. Leaf events (Windows `ReadDirectoryChangesW`, Linux
 /// `inotify`) fall through to the fast-path insert.
+///
+/// A `Rescan` reconciles every root and its expanded subtree from disk, the
+/// same reload a root's "Reload from disk" action performs.
 pub fn apply_fs_event(roots: &mut [FolderRoot], event: &FsEvent, show_hidden: bool) {
     match event {
         FsEvent::Created(path) | FsEvent::Modified(path) => {
@@ -208,6 +211,11 @@ pub fn apply_fs_event(roots: &mut [FolderRoot], event: &FsEvent, show_hidden: bo
         FsEvent::Removed(path) => {
             if let Some(parent_entries) = find_parent_entries(roots, path) {
                 parent_entries.retain(|e| e.path != *path);
+            }
+        }
+        FsEvent::Rescan => {
+            for root in roots.iter_mut() {
+                reconcile_tree_recursive(&root.path, &mut root.entries, show_hidden);
             }
         }
     }
@@ -1251,6 +1259,49 @@ mod tests {
         assert_eq!(roots[0].entries.len(), 1);
         assert_eq!(roots[0].entries[0].name, "fresh");
         assert_eq!(roots[0].entries[0].kind, EntryKind::Directory);
+    }
+
+    #[test]
+    fn apply_fs_event_rescan_reconciles_every_root_and_expanded_subtree() {
+        let first = TempDir::new().expect("create temp dir");
+        let second = TempDir::new().expect("create temp dir");
+        let sub = first.path().join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+        let stale = second.path().join("stale.txt");
+        std::fs::write(&stale, "").expect("write");
+
+        let mut roots = empty_root(first.path());
+        roots.extend(empty_root(second.path()));
+        roots[0].entries.push(TreeEntry {
+            name: "sub".to_string(),
+            path: sub.clone(),
+            kind: EntryKind::Directory,
+            expanded: true,
+            children: Vec::new(),
+        });
+        roots[1].entries.push(TreeEntry {
+            name: "stale.txt".to_string(),
+            path: stale.clone(),
+            kind: EntryKind::File,
+            expanded: false,
+            children: Vec::new(),
+        });
+        std::fs::write(first.path().join("top.txt"), "").expect("write");
+        std::fs::write(sub.join("nested.txt"), "").expect("write");
+        std::fs::remove_file(&stale).expect("remove");
+
+        apply_fs_event(&mut roots, &FsEvent::Rescan, false);
+
+        let sub_entry = roots[0]
+            .entries
+            .iter()
+            .find(|e| e.name == "sub")
+            .expect("sub kept");
+        assert!(sub_entry.expanded);
+        assert_eq!(sub_entry.children.len(), 1);
+        assert_eq!(sub_entry.children[0].name, "nested.txt");
+        assert!(roots[0].entries.iter().any(|e| e.name == "top.txt"));
+        assert!(roots[1].entries.is_empty());
     }
 
     #[cfg(windows)]

@@ -131,7 +131,7 @@ impl FindResultsPanel {
             .resizable(true)
             .default_size(160.0)
             .max_size(360.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 self.show_header(ui, &mut action);
                 if let Some(notice) = &self.notice {
                     ui.label(
@@ -304,6 +304,7 @@ impl FindResultsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     fn sample(tab_index: usize, line: usize) -> FindAllResult {
         FindAllResult {
@@ -415,7 +416,7 @@ mod tests {
         let chrome_theme = crate::app::resolved_theme::ChromeTheme::default();
         let metrics = crate::app::resolved_theme::Metrics::default();
         let mut clicked = None;
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(ctx, raw, |ui| {
             clicked = panel.show_list(ui, &chrome_theme, &metrics, action);
         });
         clicked

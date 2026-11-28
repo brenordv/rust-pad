@@ -135,7 +135,7 @@ simple, stable, and fast as possible.
 - **Portable mode** (`--portable` flag): store all config and data next to the executable for USB/portable installs
 - **Platform-standard directories**: config and data stored in OS-standard locations (`%APPDATA%`, `~/.config`, `~/Library/Application Support`) with automatic migration from older versions
 - **Security hardening**: data directories (0700) and history/session database files (0600) use restrictive permissions on Unix; bounded bincode deserialization (50 MB per edit group, 1 KB metadata, 10 MB session) prevents OOM from corrupted redb databases. Corrupted records are skipped with a warning instead of blocking startup
-- **Reproducible builds**: Rust toolchain pinned via `rust-toolchain.toml` (1.93.1 + `rustfmt`/`clippy`); all third-party GitHub Actions in CI/release/SonarCloud workflows pinned to full commit SHAs
+- **Reproducible builds**: Rust toolchain pinned via `rust-toolchain.toml` (1.99 + `rustfmt`/`clippy`); all third-party GitHub Actions in CI/release/SonarCloud workflows pinned to full commit SHAs
 - **Release integrity**: SHA256 checksums (`SHA256SUMS.txt`) published alongside release binaries for download verification
 - **Custom application icon**
 

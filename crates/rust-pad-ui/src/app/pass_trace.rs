@@ -51,6 +51,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::run_headless;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -86,7 +87,7 @@ mod tests {
 
     fn emit_with_max_level(level: tracing::Level) -> usize {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        run_headless(&ctx, egui::RawInput::default(), |_ui| {});
         let mut app = super::super::tests::test_app();
         let events = Arc::new(AtomicUsize::new(0));
         let subscriber = LevelGatedCounter {
@@ -122,14 +123,14 @@ mod tests {
         // Real causes recorded by egui itself: request twice from this file
         // (same site → dedupes to one entry carrying this file's name).
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        run_headless(&ctx, egui::RawInput::default(), |ui| {
             for _ in 0..2 {
                 ui.ctx().request_repaint();
             }
         });
         // `repaint_causes` reports the PREVIOUS pass's requests; run one
         // silent pass so the requesting pass becomes the previous one.
-        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        run_headless(&ctx, egui::RawInput::default(), |_ui| {});
         let causes = ctx.repaint_causes();
         assert!(!causes.is_empty(), "request_repaint must record a cause");
         let formatted = format_repaint_causes(&causes);

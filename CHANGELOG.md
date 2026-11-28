@@ -15,6 +15,25 @@
   Reload from Disk. Saved undo history now loads only for the exact text it was recorded against, and Reload from
   Disk clears undo and redo. Undo history saved by earlier versions can't be checked, so it is discarded the first
   time each file is opened.
+- **The workspace sidebar catches up when the file watcher misses changes.** When the operating system drops file
+  events, for example while a large batch of files changes at once, the watcher now says so and the sidebar reloads
+  every folder from disk, keeping expanded folders open. Before, that signal was ignored on Linux and never sent on
+  Windows, so the tree there could stay out of date until you used Reload from Disk.
+
+### Updated
+- Bumped `egui`, `eframe` and `egui_kittest` from `0.34.3` to `0.36.2`. egui now shapes text with the font's
+  ligatures turned on, so the editor's bundled JetBrains Mono draws `!=`, `->`, `=>`, `==`, `<=`, `>=` and `::` as
+  joined glyphs. Each character still takes its own column, so the caret and selections line up as before.
+- Bumped `egui-phosphor` from `0.12.0` to `0.14.0`.
+- Bumped `redb` from `4.2.0` to `5.0.0`. Existing databases open unchanged. On Linux, don't run rust-pad 3.2.3 or
+  earlier while this version is open: the database lock changed, and an older rust-pad can't see this version's
+  lock, so both would write the same files.
+- Bumped `notify` from `8.2.0` to `9.0.0` and `notify-debouncer-mini` from `0.7.0` to `0.8.0`.
+- Bumped `rfd` from `0.17.2` to `0.18.0`, `opener` from `0.8.5` to `0.9.0` and `dirs` from `6.0.0` to `7.0.0`.
+- Bumped `anyhow`, `arboard`, `clap`, `encoding_rs`, `libc`, `regex`, `serde_json`, `trash`, `uuid` and
+  `winresource` to their latest releases, and refreshed the rest of the lockfile. That moves `quick-xml` (Linux only)
+  from `0.38.4` to `0.41.0`, which fixes RUSTSEC-2026-0194 and RUSTSEC-2026-0195.
+- The pinned Rust toolchain moved from `1.93.1` to `1.99`. egui 0.36 needs Rust 1.95 or newer.
 
 ## [3.2.3]
 

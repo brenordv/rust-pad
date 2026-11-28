@@ -425,6 +425,7 @@ fn split_rects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
     use egui::pos2;
 
     #[test]
@@ -668,7 +669,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            run_headless(&ctx, raw, |ui| {
                 app.render_split_panes(ui, false, false);
             });
         }
@@ -748,7 +749,7 @@ mod tests {
                     )),
                     ..Default::default()
                 };
-                let _ = ctx.run_ui(raw, |ui| {
+                run_headless(&ctx, raw, |ui| {
                     app.render_split_panes(ui, false, false);
                 });
             }
@@ -814,7 +815,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            run_headless(&ctx, raw, |ui| {
                 app.render_split_panes(ui, false, false);
             });
         }
@@ -874,7 +875,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            run_headless(&ctx, raw, |ui| {
                 app.render_split_panes(ui, false, false);
             });
         };

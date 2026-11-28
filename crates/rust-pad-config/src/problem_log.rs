@@ -193,20 +193,14 @@ impl ProblemStore {
     /// Marks all entries as read.
     pub fn mark_all_as_read(&self) -> Result<()> {
         write_table!(self.db, PROBLEM_TABLE, |table| {
-            let unread: Vec<(u64, Vec<u8>)> = table
-                .iter()
-                .context("Failed to iterate problems")?
-                .filter_map(|item| {
-                    let (k, v) = item.ok()?;
-                    let id = k.value();
-                    let bytes: Vec<u8> = v.value().to_vec();
-                    if is_unread_bytes(&bytes) {
-                        Some((id, bytes))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut unread: Vec<(u64, Vec<u8>)> = Vec::new();
+            for item in table.iter().context("Failed to iterate problems")? {
+                let (k, v) = item.context("Failed to read problem entry")?;
+                let bytes = v.value().to_vec();
+                if is_unread_bytes(&bytes) {
+                    unread.push((k.value(), bytes));
+                }
+            }
 
             for (id, old_bytes) in &unread {
                 if let Some(entry) = decode_entry(*id, old_bytes) {
@@ -224,11 +218,8 @@ impl ProblemStore {
     pub fn unread_count(&self) -> Result<usize> {
         read_table!(self.db, PROBLEM_TABLE, |table| {
             let mut count = 0usize;
-            for (_, v) in table
-                .iter()
-                .context("Failed to iterate problems")?
-                .flatten()
-            {
+            for item in table.iter().context("Failed to iterate problems")? {
+                let (_, v) = item.context("Failed to read problem entry")?;
                 if is_unread_bytes(v.value()) {
                     count += 1;
                 }
@@ -243,8 +234,9 @@ impl ProblemStore {
             let keys: Vec<u64> = table
                 .iter()
                 .context("Failed to iterate problems")?
-                .filter_map(|item| item.ok().map(|(k, _)| k.value()))
-                .collect();
+                .map(|item| item.map(|(k, _)| k.value()))
+                .collect::<std::result::Result<_, _>>()
+                .context("Failed to read problem entry")?;
 
             for key in &keys {
                 let _ = table.remove(*key);

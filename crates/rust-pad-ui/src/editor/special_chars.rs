@@ -3,6 +3,7 @@
 //! Renders invisible characters (NBSP, ZWSP, ZWNJ, ZWJ), whitespace indicators
 //! (space dots, tab arrows), and line ending badges (LF, CR, CRLF) as overlays.
 
+use egui::text::ByteIndex;
 use egui::{Color32, FontId, Pos2, Rect, Vec2};
 use rust_pad_core::encoding::LineEnding;
 
@@ -146,7 +147,7 @@ impl<'a> EditorWidget<'a> {
                     let color = job
                         .sections
                         .iter()
-                        .find(|s| s.byte_range.contains(&byte_idx))
+                        .find(|s| s.byte_range.contains(&ByteIndex(byte_idx)))
                         .map(|s| s.format.color)
                         .unwrap_or(self.theme.text_color);
                     colors.push(color);

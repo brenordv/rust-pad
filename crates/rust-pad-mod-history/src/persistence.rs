@@ -244,7 +244,7 @@ impl PersistenceLayer {
             let start = history_key(doc_id, from_seq);
             let (_, end) = doc_range(doc_id);
             let replaced: Vec<String> = history
-                .range::<&str>(start.as_str()..end.as_str())
+                .range(start.as_str()..end.as_str())
                 .context("Failed to range query history table")?
                 .map(|entry| entry.map(|(key, _)| key.value().to_string()))
                 .collect::<std::result::Result<_, _>>()
@@ -329,7 +329,7 @@ impl PersistenceLayer {
             .with_limit(MAX_EDIT_GROUP_BYTES);
 
         for entry in table
-            .range::<&str>(start..end)
+            .range(start..end)
             .context("Failed to range query history table")?
         {
             let (key_guard, value_guard) = entry.context("Failed to read history entry")?;
@@ -364,10 +364,14 @@ impl PersistenceLayer {
             .context("Failed to open history table")?;
 
         let (start, end) = doc_range(doc_id);
-        let count = table
-            .range::<&str>(start.as_str()..end.as_str())
+        let mut count = 0;
+        for entry in table
+            .range(start.as_str()..end.as_str())
             .context("Failed to range query for count")?
-            .count();
+        {
+            entry.context("Failed to read history entry")?;
+            count += 1;
+        }
 
         Ok(count)
     }
@@ -394,7 +398,7 @@ impl PersistenceLayer {
 
             let (start, end) = doc_range(doc_id);
             let keys_to_remove: Vec<String> = table
-                .range::<&str>(start.as_str()..end.as_str())
+                .range(start.as_str()..end.as_str())
                 .context("Failed to range query for eviction")?
                 .take(count)
                 .filter_map(|entry| entry.ok().map(|(k, _)| k.value().to_string()))
@@ -428,10 +432,11 @@ impl PersistenceLayer {
 
             let (start, end) = doc_range(doc_id);
             let keys_to_remove: Vec<String> = table
-                .range::<&str>(start.as_str()..end.as_str())
+                .range(start.as_str()..end.as_str())
                 .context("Failed to range query for deletion")?
-                .filter_map(|entry| entry.ok().map(|(k, _)| k.value().to_string()))
-                .collect();
+                .map(|entry| entry.map(|(k, _)| k.value().to_string()))
+                .collect::<std::result::Result<_, _>>()
+                .context("Failed to read history entry")?;
 
             for key in &keys_to_remove {
                 table
@@ -501,7 +506,7 @@ impl PersistenceLayer {
             .open_table(META_TABLE)
             .context("Failed to open meta table")?;
 
-        match table.get(doc_id).context("Failed to read metadata")? {
+        let next_seq = match table.get(doc_id).context("Failed to read metadata")? {
             Some(guard) => {
                 match bincode::DefaultOptions::new()
                     .with_fixint_encoding()
@@ -509,17 +514,18 @@ impl PersistenceLayer {
                     .with_limit(MAX_META_BYTES)
                     .deserialize::<DocumentMeta>(guard.value())
                 {
-                    Ok(meta) => Ok(Some(meta.next_seq)),
+                    Ok(meta) => Some(meta.next_seq),
                     Err(e) => {
                         tracing::warn!(
                             "Corrupted metadata for '{doc_id}', resetting history state: {e}"
                         );
-                        Ok(None)
+                        None
                     }
                 }
             }
-            None => Ok(None),
-        }
+            None => None,
+        };
+        Ok(next_seq)
     }
 
     /// Loads the `(next_seq, fingerprint)` record written by a document's

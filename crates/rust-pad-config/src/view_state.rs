@@ -201,13 +201,7 @@ impl ViewStateStore {
         read_table!(self.db, VIEW_STATE_TABLE, |table| {
             let mut out = Vec::new();
             for entry in table.iter().context("Failed to iterate view-state table")? {
-                let (k, v) = match entry {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        tracing::warn!("Skipping unreadable view-state entry: {e}");
-                        continue;
-                    }
-                };
+                let (k, v) = entry.context("Failed to read view-state entry")?;
                 let key = k.value().to_string();
                 if let Some(state) = deserialize_record::<ViewState>(
                     v.value(),

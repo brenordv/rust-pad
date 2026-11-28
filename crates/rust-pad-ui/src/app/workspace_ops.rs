@@ -1172,6 +1172,13 @@ impl App {
             }
         }
 
+        if events.contains(&FsEvent::Rescan) {
+            tracing::info!(
+                roots = self.workspace_sidebar.tree.len(),
+                "Filesystem watcher missed events; reloading workspace roots from disk"
+            );
+        }
+
         for event in &events {
             self.notify_tree(event);
         }

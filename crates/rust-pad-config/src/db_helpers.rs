@@ -46,6 +46,10 @@ pub(crate) fn open_or_create_db(path: &Path, label: &str) -> Result<Database> {
 /// The body block has access to the table and should return a `Result<T>`.
 /// Any `?` inside the body propagates out of the enclosing function.
 ///
+/// The body's value is bound to a local before the block ends. Access guards
+/// borrow the table, and a temporary guard in the body's tail expression
+/// would otherwise be dropped after the table it borrows.
+///
 /// # Example
 /// ```ignore
 /// let entries = read_table!(self.db, MY_TABLE, |table| {
@@ -64,7 +68,8 @@ macro_rules! read_table {
         let $table = __read_txn
             .open_table($table_def)
             .context("Failed to open table")?;
-        $body
+        let __result = $body;
+        __result
     }};
 }
 pub(crate) use read_table;

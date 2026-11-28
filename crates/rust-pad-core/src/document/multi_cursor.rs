@@ -7,6 +7,8 @@ use crate::cursor::char_to_pos;
 
 use super::{Document, UndoSnapshot};
 
+use std::cmp::Reverse;
+
 /// A selection range captured against the current buffer.
 ///
 /// `(start_char_idx, end_char_idx, source_index, is_primary)`. When the cursor
@@ -106,7 +108,7 @@ impl Document {
 
         // Descending pass: delete each selection, then insert. Lower-index
         // positions stay valid because we only mutate from the end backwards.
-        ranges.sort_by(|a, b| b.0.cmp(&a.0));
+        ranges.sort_by_key(|r| Reverse(r.0));
         for &(start, end, _, _) in &ranges {
             if end > start {
                 let _ = self.buffer.remove(start, end);
@@ -159,7 +161,7 @@ impl Document {
             .collect();
 
         // Descending pass: delete + insert each per-cursor text.
-        ranges.sort_by(|a, b| b.0.cmp(&a.0));
+        ranges.sort_by_key(|r| Reverse(r.0));
         for &(start, end, text, _, _) in &ranges {
             if end > start {
                 let _ = self.buffer.remove(start, end);
@@ -202,7 +204,7 @@ impl Document {
         let snapshot = self.snapshot_for_undo();
 
         let mut indices = self.collect_cursor_indices();
-        indices.sort_by(|a, b| b.0.cmp(&a.0));
+        indices.sort_by_key(|r| Reverse(r.0));
 
         for &(char_idx, _, _) in &indices {
             if char_idx > 0 {
@@ -252,7 +254,7 @@ impl Document {
                 }
             }
         }
-        ranges.sort_by(|a, b| b.0.cmp(&a.0));
+        ranges.sort_by_key(|r| Reverse(r.0));
 
         for &(start, end, _, _) in &ranges {
             let _ = self.buffer.remove(start, end);
@@ -299,7 +301,7 @@ impl Document {
 
         let total = self.buffer.len_chars();
         let mut indices = self.collect_cursor_indices();
-        indices.sort_by(|a, b| b.0.cmp(&a.0));
+        indices.sort_by_key(|r| Reverse(r.0));
 
         for &(char_idx, _, _) in &indices {
             if char_idx < total {

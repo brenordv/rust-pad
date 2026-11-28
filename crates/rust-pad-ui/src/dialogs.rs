@@ -355,7 +355,7 @@ impl FindReplaceDialog {
             let mut last_button_id: Option<egui::Id> = None;
             let header_rect = egui::CentralPanel::default()
                 .frame(window_frame)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let dc = chrome::dialog_header_and_body(
                         ui,
                         "Find and Replace",
@@ -931,6 +931,7 @@ impl GoToLineDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     // ── Find & Replace focus flag ─────────────────────────────────────
 
@@ -992,7 +993,7 @@ mod tests {
             ..Default::default()
         };
         let mut measured = 0.0_f32;
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(&ctx, raw, |ui| {
             measured = dialog.measure_content_height(ui.ctx(), &chrome, &metrics);
         });
         // Taller than the 36px header band, and not implausibly large.
@@ -1294,7 +1295,7 @@ mod tests {
         };
         let chrome = ChromeTheme::default();
         let metrics = Metrics::default();
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(ctx, raw, |ui| {
             // The editor is focusable (Sense::click_and_drag) in the app and is
             // registered before the dialog, so it is a genuine spatial-nav / Tab
             // escape target.

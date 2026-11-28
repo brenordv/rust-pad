@@ -272,6 +272,7 @@ pub(crate) fn show_root_context_menu(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::run_headless;
     use std::path::PathBuf;
 
     use eframe::egui;
@@ -356,7 +357,7 @@ mod tests {
         let path = Path::new("/proj/src/main.rs");
         let mut out = None;
         let frame = |events: Vec<egui::Event>, out: &mut Option<CopyPathRequest>| {
-            let _ = ctx.run_ui(screen_input(events), |ui| {
+            run_headless(&ctx, screen_input(events), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
                 ui.spacing_mut().interact_size = egui::vec2(120.0, 24.0);
@@ -441,7 +442,7 @@ mod tests {
     #[test]
     fn copy_path_menu_and_submenu_render_without_panic() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(screen_input(Vec::new()), |ui| {
+        run_headless(&ctx, screen_input(Vec::new()), |ui| {
             let mut out = None;
             copy_path_menu(ui, Path::new("/p/a.rs"), Some(Path::new("/p")), &mut out);
             let mut action = SidebarAction::None;

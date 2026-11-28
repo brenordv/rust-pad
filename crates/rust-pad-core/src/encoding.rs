@@ -140,8 +140,10 @@ pub fn decode_bytes(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
                 );
             }
             let u16s: Vec<u16> = content
-                .chunks_exact(2)
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
                 .collect();
             String::from_utf16(&u16s).context("invalid UTF-16 LE content")
         }
@@ -159,8 +161,10 @@ pub fn decode_bytes(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
                 );
             }
             let u16s: Vec<u16> = content
-                .chunks_exact(2)
-                .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
                 .collect();
             String::from_utf16(&u16s).context("invalid UTF-16 BE content")
         }
