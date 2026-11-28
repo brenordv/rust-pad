@@ -126,6 +126,52 @@ impl App {
         }
     }
 
+    /// Handles the Save & Close choice of the Unsaved Changes prompt.
+    ///
+    /// A file-backed tab is saved and closed; when the save fails it stays
+    /// open with its changes, the failure is recorded in Help > Problems, and
+    /// a Close All in progress ends. An untitled tab is sent to the Save As
+    /// flow and kept open.
+    pub(crate) fn confirm_close_save(&mut self, idx: usize) {
+        if idx >= self.tabs.tab_count() {
+            self.dialog_state = DialogState::None;
+            self.continue_close_all();
+            return;
+        }
+        if self.tabs.documents[idx].file_path.is_some() {
+            match self.tabs.documents[idx].save() {
+                Ok(()) => {
+                    self.cleanup_session_for_tab(idx);
+                    self.tabs.close_tab(idx);
+                    self.dialog_state = DialogState::None;
+                    self.continue_close_all();
+                }
+                Err(e) => {
+                    let title = self.tabs.documents[idx].title.as_str();
+                    tracing::warn!(
+                        file = %title,
+                        error = %format!("{e:#}"),
+                        "Save & Close failed; tab kept open"
+                    );
+                    let mut message = format!(
+                        "Save & Close couldn't save '{title}', so the tab stays open with its changes: {e:#}"
+                    );
+                    if self.closing_all {
+                        message.push_str(". Close All stopped at this tab.");
+                    }
+                    crate::problem_log::log_problem(&message);
+                    self.dialog_state = DialogState::None;
+                    self.closing_all = false;
+                }
+            }
+        } else {
+            self.tabs.switch_to(idx);
+            self.dialog_state = DialogState::None;
+            self.closing_all = false;
+            self.save_as_dialog();
+        }
+    }
+
     /// Requests a reload of the active document from disk.
     ///
     /// If the document is modified, prompts for confirmation first.
@@ -287,5 +333,208 @@ impl App {
             // No more modified tabs: close-all is complete
             self.closing_all = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::test_app;
+    use crate::test_support::{key_press, run_headless};
+    use rust_pad_core::encoding::TextEncoding;
+    use std::path::{Path, PathBuf};
+
+    fn render_close_prompt(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        run_headless(ctx, raw, |ui| app.show_confirm_close_dialog(ui.ctx()));
+    }
+
+    /// Lays the Unsaved Changes prompt out in one empty pass, then presses
+    /// Enter on its highlighted choice.
+    fn choose_highlighted_close_choice(app: &mut App) {
+        let ctx = egui::Context::default();
+        render_close_prompt(app, &ctx, Vec::new());
+        render_close_prompt(app, &ctx, vec![key_press(egui::Key::Enter)]);
+    }
+
+    /// Points the active tab at `name` under a directory that doesn't exist,
+    /// so saving it fails, and types into it.
+    fn edit_unwritable_tab(app: &mut App, dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join("no-such-dir").join(name);
+        let doc = app.tabs.active_doc_mut();
+        doc.file_path = Some(path.clone());
+        doc.title = name.to_string();
+        doc.insert_text("unsaved edit");
+        path
+    }
+
+    /// Writes "original" to `name`, opens it in a new tab and types into it.
+    /// Returns the tab's index and the file's path.
+    fn open_edited_file(app: &mut App, dir: &Path, name: &str) -> (usize, PathBuf) {
+        let path = dir.join(name);
+        std::fs::write(&path, "original").unwrap();
+        app.tabs.open_file(&path).unwrap();
+        app.tabs.active_doc_mut().insert_text("edited ");
+        (app.tabs.active, path)
+    }
+
+    /// Marks a file dialog as open, so a Save As request returns before it
+    /// starts a native dialog.
+    fn hold_file_dialog_open(app: &mut App) {
+        app.io_activity.dialog_open = true;
+    }
+
+    fn problem_since(baseline: usize, needle: &str) -> Option<String> {
+        crate::problem_log::records_since(baseline)
+            .into_iter()
+            .map(|entry| entry.message)
+            .find(|message| message.contains(needle))
+    }
+
+    #[test]
+    fn save_and_close_keeps_the_tab_when_the_file_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        let path = edit_unwritable_tab(&mut app, dir.path(), "save-close-unwritable.txt");
+        app.dialog_state = DialogState::ConfirmClose(0);
+        app.confirm_focus = 0;
+        crate::problem_log::init_for_tests();
+        let baseline = crate::problem_log::snapshot_record_count();
+
+        choose_highlighted_close_choice(&mut app);
+
+        assert_eq!(app.tabs.tab_count(), 1);
+        let doc = &app.tabs.documents[0];
+        assert_eq!(doc.file_path.as_deref(), Some(path.as_path()));
+        assert_eq!(doc.title, "save-close-unwritable.txt");
+        assert_eq!(doc.buffer.to_string(), "unsaved edit");
+        assert!(doc.modified);
+        assert!(matches!(app.dialog_state, DialogState::None));
+        let message = problem_since(baseline, "save-close-unwritable.txt").unwrap();
+        assert!(message.contains("failed to write file"));
+        assert!(!message.contains("Close All stopped at this tab."));
+    }
+
+    #[test]
+    fn save_and_close_keeps_the_tab_when_the_encoding_cannot_hold_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("save-close-legacy.txt");
+        std::fs::write(&path, "original").unwrap();
+        let mut app = test_app();
+        app.tabs.open_file(&path).unwrap();
+        let idx = app.tabs.active;
+        let doc = app.tabs.active_doc_mut();
+        doc.encoding = TextEncoding::Legacy("windows-1252");
+        doc.insert_text("\u{1F600}");
+        app.dialog_state = DialogState::ConfirmClose(idx);
+
+        app.confirm_close_save(idx);
+
+        let doc = &app.tabs.documents[idx];
+        assert_eq!(doc.file_path.as_deref(), Some(path.as_path()));
+        assert!(doc.modified);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert!(matches!(app.dialog_state, DialogState::None));
+    }
+
+    #[test]
+    fn close_all_stops_at_a_tab_whose_save_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        let unwritable = edit_unwritable_tab(&mut app, dir.path(), "close-all-unwritable.txt");
+        let (_, writable) = open_edited_file(&mut app, dir.path(), "close-all-writable.txt");
+        crate::problem_log::init_for_tests();
+        let baseline = crate::problem_log::snapshot_record_count();
+        app.close_all_tabs();
+        let DialogState::ConfirmClose(prompted) = app.dialog_state else {
+            panic!("Close All didn't prompt for a modified tab");
+        };
+
+        app.confirm_close_save(prompted);
+
+        assert!(matches!(app.dialog_state, DialogState::None));
+        assert!(!app.closing_all);
+        assert_eq!(app.tabs.tab_count(), 2);
+        assert_eq!(
+            app.tabs.documents[0].file_path.as_deref(),
+            Some(unwritable.as_path())
+        );
+        assert_eq!(
+            app.tabs.documents[1].file_path.as_deref(),
+            Some(writable.as_path())
+        );
+        assert!(app.tabs.documents.iter().all(|doc| doc.modified));
+        assert_eq!(std::fs::read_to_string(&writable).unwrap(), "original");
+        let message = problem_since(baseline, "close-all-unwritable.txt").unwrap();
+        assert!(message.contains("Close All stopped at this tab."));
+    }
+
+    #[test]
+    fn save_and_close_on_an_untitled_tab_keeps_it_and_ends_close_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        app.tabs.active_doc_mut().insert_text("untitled edit");
+        open_edited_file(&mut app, dir.path(), "untitled-sibling.txt");
+        hold_file_dialog_open(&mut app);
+        app.closing_all = true;
+        app.dialog_state = DialogState::ConfirmClose(0);
+
+        app.confirm_close_save(0);
+
+        assert_eq!(app.tabs.tab_count(), 2);
+        assert_eq!(app.tabs.active, 0);
+        let doc = &app.tabs.documents[0];
+        assert!(doc.file_path.is_none());
+        assert_eq!(doc.buffer.to_string(), "untitled edit");
+        assert!(matches!(app.dialog_state, DialogState::None));
+        assert!(!app.closing_all);
+    }
+
+    #[test]
+    fn save_and_close_writes_the_file_and_closes_the_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        let (idx, path) = open_edited_file(&mut app, dir.path(), "save-close-ok.txt");
+        app.dialog_state = DialogState::ConfirmClose(idx);
+
+        app.confirm_close_save(idx);
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited original");
+        assert!(app
+            .tabs
+            .documents
+            .iter()
+            .all(|doc| doc.file_path.as_deref() != Some(path.as_path())));
+        assert!(matches!(app.dialog_state, DialogState::None));
+    }
+
+    #[test]
+    fn close_all_prompts_for_the_next_tab_after_a_successful_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        let (_, first) = open_edited_file(&mut app, dir.path(), "close-all-first.txt");
+        let (_, second) = open_edited_file(&mut app, dir.path(), "close-all-second.txt");
+        app.close_all_tabs();
+        let DialogState::ConfirmClose(prompted) = app.dialog_state else {
+            panic!("Close All didn't prompt for a modified tab");
+        };
+
+        app.confirm_close_save(prompted);
+
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "edited original");
+        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
+        assert!(app.closing_all);
+        assert_eq!(app.tabs.tab_count(), 1);
+        assert_eq!(
+            app.tabs.documents[0].file_path.as_deref(),
+            Some(second.as_path())
+        );
     }
 }

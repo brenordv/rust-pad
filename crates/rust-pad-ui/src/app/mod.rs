@@ -1382,31 +1382,6 @@ impl App {
         }
     }
 
-    /// Handles the "Save & Close" choice of the confirm-close dialog.
-    ///
-    /// A file-backed tab is saved and closed. An untitled tab is instead sent
-    /// to the save-as flow and kept open, so its content is never silently
-    /// discarded.
-    fn confirm_close_save(&mut self, idx: usize) {
-        if idx >= self.tabs.tab_count() {
-            self.dialog_state = DialogState::None;
-            self.continue_close_all();
-            return;
-        }
-        if self.tabs.documents[idx].file_path.is_some() {
-            let _ = self.tabs.documents[idx].save();
-            self.cleanup_session_for_tab(idx);
-            self.tabs.close_tab(idx);
-            self.dialog_state = DialogState::None;
-            self.continue_close_all();
-        } else {
-            self.tabs.switch_to(idx);
-            self.dialog_state = DialogState::None;
-            self.closing_all = false;
-            self.save_as_dialog();
-        }
-    }
-
     /// Handles the "Discard" choice of the confirm-close dialog.
     fn confirm_close_discard(&mut self, idx: usize) {
         if idx < self.tabs.tab_count() {

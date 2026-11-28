@@ -137,7 +137,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::tests::test_app;
-    use crate::test_support::run_headless_output;
+    use crate::test_support::{key_press, run_headless_output};
     use egui::{ViewportCommand, ViewportId};
     use rust_pad_config::session::SessionStore;
     use rust_pad_config::test_storage::SharedMemoryStorage;
@@ -176,16 +176,6 @@ mod tests {
 
     fn file_session_store(dir: &tempfile::TempDir) -> SessionStore {
         SessionStore::open(&dir.path().join("session.redb")).unwrap()
-    }
-
-    fn key_press(key: egui::Key) -> egui::Event {
-        egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }
     }
 
     fn render_dialog(

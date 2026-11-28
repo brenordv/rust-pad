@@ -1,5 +1,16 @@
 //! Helpers shared by the crate's headless egui tests.
 
+/// Returns a press of `key` with no modifiers.
+pub(crate) fn key_press(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
 /// Runs one headless egui pass and discards its output.
 ///
 /// In debug builds egui asserts that a pass's texture uploads were applied

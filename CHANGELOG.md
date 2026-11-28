@@ -46,6 +46,10 @@
 - **Logs go to stderr, as CONTRIBUTING describes.** They went to stdout, so the capture commands in CONTRIBUTING
   saved nothing. Workspace log lines now also include the underlying cause of an error, not only its outer
   message.
+- **Save & Close keeps the tab when the save fails.** Choosing Save & Close in the Unsaved Changes prompt closed
+  the tab even when the file couldn't be written (a read-only or locked file, a full disk, or a character the file's
+  encoding can't hold), so the changes were lost without a message. The tab now stays open with its changes, the
+  reason appears in Help > Problems, and Close All stops at that tab.
 
 ### Updated
 - Bumped `egui`, `eframe` and `egui_kittest` from `0.34.3` to `0.36.2`. egui now shapes text with the font's
