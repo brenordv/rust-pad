@@ -133,6 +133,7 @@ simple, stable, and fast as possible.
 - **Bundled fonts**: IBM Plex Sans (UI) and JetBrains Mono (editor) are compiled in, so the app looks the same on every platform; DejaVu Sans Mono is bundled for PDF export. All licenses in `THIRD_PARTY_LICENSES.md` and under Help → About → Third-Party Notices
 - **CLI support**: open files from the command line, `--new-file` flag to create a tab with given text
 - **Portable mode** (`--portable` flag): store all config and data next to the executable for USB/portable installs
+- **Single instance** (optional, off by default): files opened while rust-pad is running go to the open window instead of a new one; see [Single instance](#single-instance)
 - **Platform-standard directories**: config and data stored in OS-standard locations (`%APPDATA%`, `~/.config`, `~/Library/Application Support`) with automatic migration from older versions
 - **Security hardening**: data directories (0700) and history/session database files (0600) use restrictive permissions on Unix; bounded bincode deserialization (50 MB per edit group, 1 KB metadata, 10 MB session) prevents OOM from corrupted redb databases. Corrupted records are skipped with a warning instead of blocking startup
 - **Reproducible builds**: Rust toolchain pinned via `rust-toolchain.toml` (1.99 + `rustfmt`/`clippy`); all third-party GitHub Actions in CI/release/SonarCloud workflows pinned to full commit SHAs
@@ -284,6 +285,7 @@ The config file is created automatically on the first launch with default values
 | `show_hidden_files`       | bool   | `false`                       | Show hidden files/folders (names starting with `.`) in the workspace tree.                                           |
 | `show_line_numbers`       | bool   | `true`                        | Display the line number gutter.                                                                                       |
 | `show_special_chars`      | bool   | `false`                       | Show whitespace and line-ending markers.                                                                              |
+| `single_instance`         | bool   | `false`                       | Hand files and `--new-file` text from new launches to the running window (Settings → General). Ignored in portable mode. |
 | `sync_scroll_enabled`     | bool   | `false`                       | Mirror user-initiated scroll deltas between split-view panes.                                                         |
 | `sync_scroll_horizontal`  | bool   | `true`                        | Mirror horizontal scrolling in addition to vertical when synchronized scrolling is enabled.                           |
 | `themes`                  | array  | (the 8 built-in themes)       | Array of theme definitions (Aurora Dark/Light, Graphite Dark/Light, Dark, Light, Dusk, Wacky). See below.             |
@@ -389,6 +391,30 @@ rust-pad --new-file "Hello, world!"
 # Portable mode: store config and data next to the executable
 rust-pad --portable
 ```
+
+### Single instance
+
+Turn on **Settings → General → Open files from new launches in this window** and rust-pad stays in one
+window: launching it again, from a terminal (`rust-pad notes.txt`, `rust-pad --new-file "text"`) or with
+"Open with" in the file manager, opens the files in the running window and brings it forward. The launch
+exits without opening a window of its own. It is off by default.
+
+It works only with the standard data folder, never in portable mode: the launch hands its files over
+through a small inbox in the data folder, and only the standard folder is known to belong to you alone.
+With `--portable` the setting has no effect and every launch opens its own window.
+
+Limits:
+- macOS: "Open With" from Finder into a running window isn't handled; launching from a terminal works.
+- Windows may not let rust-pad take focus, in which case the window flashes in the taskbar instead.
+  Wayland never moves focus.
+- If the running window closes or crashes just after it took a launch, that launch's files aren't
+  opened. How many were lost shows up in Help → Problems: right away for a window that closed, and in the
+  next window that opens new launches after a crash.
+- When the running window doesn't answer, a launch waits up to 5 seconds and then opens its own window.
+- With two windows open, whichever closes last saves the settings, this one included.
+
+A second window, for example one opened while the setting was off, can't keep its unsaved tabs for the
+next start, because the first window holds the session data. It asks before closing with unsaved tabs.
 
 ## File Size Limits
 

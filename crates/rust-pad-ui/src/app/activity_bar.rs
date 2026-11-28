@@ -106,8 +106,22 @@ impl App {
         let width = ui.available_width();
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, ACTIVITY_ITEM_HEIGHT), Sense::CLICK);
+        let degraded_text = match (
+            crate::problem_log::held_elsewhere(),
+            self.session_store.is_none(),
+        ) {
+            (true, true) => {
+                "Another rust-pad window is using this data folder; this window won't keep \
+                 its tabs, undo history or problems."
+            }
+            (true, false) => {
+                "Another rust-pad window is using this data folder's problem log; this \
+                 window's problems aren't recorded."
+            }
+            (false, _) => "Problem log unavailable",
+        };
         let accessible_label = if item.degraded {
-            format!("{} (problem log unavailable)", item.label)
+            format!("{} ({degraded_text})", item.label)
         } else {
             item.label.to_string()
         };
@@ -154,7 +168,7 @@ impl App {
 
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         if item.degraded {
-            response.on_hover_text("Problem log unavailable")
+            response.on_hover_text(degraded_text)
         } else {
             response.on_hover_text(item.label)
         }

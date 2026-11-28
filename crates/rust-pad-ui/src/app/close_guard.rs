@@ -21,7 +21,9 @@ impl App {
     /// An open dialog keeps its state (a Close All in progress included), so
     /// the user finishes it and the next close attempt asks. A hidden window
     /// is restored and focused so the user sees why it didn't close.
-    pub(crate) fn guard_unpersisted_close(&mut self, ctx: &egui::Context) {
+    ///
+    /// Returns `true` when it cancelled a close.
+    pub(crate) fn guard_unpersisted_close(&mut self, ctx: &egui::Context) -> bool {
         let (close_requested, hidden) = ctx.input(|i| {
             let viewport = i.viewport();
             (
@@ -30,11 +32,11 @@ impl App {
             )
         });
         if !close_requested || self.close_confirmed {
-            return;
+            return false;
         }
         let unsaved = self.unsaved_tab_count();
         if unsaved == 0 || self.can_keep_unsaved_tabs() {
-            return;
+            return false;
         }
 
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -50,6 +52,7 @@ impl App {
             self.dialog_state = DialogState::ConfirmCloseUnpersisted;
             self.confirm_focus = CONFIRM_CLOSE_UNPERSISTED_CHOICES.len() - 1;
         }
+        true
     }
 
     /// Number of open tabs with unsaved changes.
@@ -155,7 +158,9 @@ mod tests {
 
     fn run_guard(app: &mut App, raw: &egui::RawInput) -> Vec<ViewportCommand> {
         let ctx = egui::Context::default();
-        let output = ctx.run_logic(raw, |ctx| app.guard_unpersisted_close(ctx));
+        let output = ctx.run_logic(raw, |ctx| {
+            app.guard_unpersisted_close(ctx);
+        });
         output
             .viewport_commands
             .get(&ViewportId::ROOT)

@@ -13,6 +13,7 @@ pub mod workspace;
 
 pub use color::HexColor;
 pub use config::{AppConfig, ConfigLoadReport, RecentFilesCleanup, WindowGeometry};
+pub use db_helpers::is_held_elsewhere;
 pub use permissions::{set_owner_only_dir_permissions, set_owner_only_file_permissions};
 pub use problem_log::{ProblemEntry, ProblemStore};
 pub use session::{SessionData, SessionStore, SessionTabEntry};

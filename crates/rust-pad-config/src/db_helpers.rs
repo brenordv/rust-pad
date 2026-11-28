@@ -41,6 +41,17 @@ pub(crate) fn open_or_create_db(path: &Path, label: &str) -> Result<Database> {
     Ok(db)
 }
 
+/// Returns `true` when `error` comes from opening a redb database that
+/// another handle already holds open (another rust-pad process, usually).
+pub fn is_held_elsewhere(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<redb::DatabaseError>(),
+            Some(redb::DatabaseError::DatabaseAlreadyOpen)
+        )
+    })
+}
+
 /// Opens a read transaction and table, binding the table to `$table`.
 ///
 /// The body block has access to the table and should return a `Result<T>`.
@@ -151,6 +162,32 @@ mod tests {
             .with_fixint_encoding()
             .serialize(value)
             .expect("test serialize")
+    }
+
+    #[test]
+    fn is_held_elsewhere_finds_database_already_open_under_context() {
+        let error = anyhow::Error::new(redb::DatabaseError::DatabaseAlreadyOpen)
+            .context("Failed to open problem-log database");
+
+        assert!(is_held_elsewhere(&error));
+    }
+
+    #[test]
+    fn is_held_elsewhere_is_false_for_other_errors() {
+        let error = anyhow::anyhow!("disk full").context("Failed to open session database");
+
+        assert!(!is_held_elsewhere(&error));
+    }
+
+    #[test]
+    fn is_held_elsewhere_is_true_for_a_second_open_of_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.redb");
+        let _first = open_or_create_db(&path, "test").unwrap();
+
+        let second = open_or_create_db(&path, "test");
+
+        assert!(is_held_elsewhere(&second.unwrap_err()));
     }
 
     #[test]

@@ -3263,6 +3263,8 @@ dependencies = [
  "ropey",
  "rust-pad-config",
  "rust-pad-core",
+ "serde",
+ "serde_json",
  "syntect",
  "tempfile",
  "tracing",

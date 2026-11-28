@@ -4,6 +4,7 @@ mod editor;
 pub mod icons;
 pub mod io_worker;
 pub mod problem_log;
+pub mod single_instance;
 mod tabs;
 #[cfg(test)]
 mod test_support;

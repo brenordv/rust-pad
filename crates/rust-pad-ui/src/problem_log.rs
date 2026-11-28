@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use rust_pad_config::problem_log::ProblemStore;
 
@@ -16,6 +17,16 @@ static STORE: OnceLock<Arc<ProblemStore>> = OnceLock::new();
 /// Set while the store's unread count can't be read.
 static UNREAD_COUNT_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// Set when the store couldn't open because another handle held it,
+/// which means another rust-pad window is using the same data folder.
+static HELD_ELSEWHERE: AtomicBool = AtomicBool::new(false);
+
+/// How long [`init`] keeps retrying an open that another window still holds,
+/// when asked to.
+const HELD_RETRY_LIMIT: Duration = Duration::from_secs(1);
+/// Pause between those retries.
+const HELD_RETRY_PAUSE: Duration = Duration::from_millis(50);
+
 /// Initializes the global problem store.
 ///
 /// When `portable` is true the database is created next to the executable;
@@ -24,17 +35,26 @@ static UNREAD_COUNT_WARNED: AtomicBool = AtomicBool::new(false);
 /// Must be called exactly once, before any other function in this module.
 /// If the database cannot be opened the global remains empty and all
 /// subsequent operations fall back to tracing-only logging.
-pub fn init(portable: bool) {
+///
+/// With `retry_while_held`, an open that fails because another handle holds
+/// the database is retried for up to a second: a window that just exited
+/// closes its problem log a moment after it releases the instance lock.
+pub fn init(portable: bool, retry_while_held: bool) {
     let path = if portable {
         rust_pad_config::paths::portable_problem_log_file_path()
     } else {
         ProblemStore::default_path()
     };
-    match ProblemStore::open(&path) {
+    let opened =
+        retry_while_held_elsewhere(retry_while_held, HELD_RETRY_LIMIT, HELD_RETRY_PAUSE, || {
+            ProblemStore::open(&path)
+        });
+    match opened {
         Ok(store) => {
             let _ = STORE.set(Arc::new(store));
         }
         Err(e) => {
+            HELD_ELSEWHERE.store(rust_pad_config::is_held_elsewhere(&e), Ordering::Relaxed);
             tracing::warn!(
                 path = %path.display(),
                 error = %format!("{e:#}"),
@@ -42,6 +62,34 @@ pub fn init(portable: bool) {
             );
         }
     }
+}
+
+/// Runs `open`, and while `retry` is set and it fails because another
+/// handle holds the database, runs it again every `pause` until `limit` has
+/// passed. Returns the last result.
+fn retry_while_held_elsewhere<T>(
+    retry: bool,
+    limit: Duration,
+    pause: Duration,
+    mut open: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let started = Instant::now();
+    loop {
+        match open() {
+            Err(e)
+                if retry && rust_pad_config::is_held_elsewhere(&e) && started.elapsed() < limit =>
+            {
+                std::thread::sleep(pause);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Returns `true` when the problem log couldn't open because another
+/// rust-pad window holds it.
+pub fn held_elsewhere() -> bool {
+    HELD_ELSEWHERE.load(Ordering::Relaxed)
 }
 
 /// Returns a reference to the global problem store, if available.
@@ -157,25 +205,25 @@ pub fn records_since(baseline: usize) -> Vec<rust_pad_config::problem_log::Probl
 /// Initialises a temp-backed problem store for unit tests so later
 /// calls to [`warn_problem`] / [`info_problem`] actually persist.
 ///
-/// Idempotent: subsequent calls are no-ops because the underlying
-/// `OnceLock` only accepts a single write. Tests that need an isolated
-/// store should not rely on this; they should construct a
-/// `ProblemStore` directly and inspect it. This helper exists so the
-/// `complete_copy_contents` tests can observe the `[CC05]` / `[CC06]`
-/// emissions in a shared process-wide log.
+/// Idempotent: the store is opened once, and a call made while another
+/// thread is opening it waits for that open to finish. Tests that need an
+/// isolated store should not rely on this; they should construct a
+/// `ProblemStore` directly and inspect it. This helper exists so tests can
+/// observe what the code under test logs to the shared process-wide store.
+///
+/// # Panics
+///
+/// Panics if the temp store can't be opened.
 #[cfg(test)]
 pub fn init_for_tests() {
     use rust_pad_config::problem_log::ProblemStore;
-    if STORE.get().is_some() {
-        return;
-    }
-    let tmp = std::env::temp_dir().join(format!(
-        "rust-pad-test-problems-{}.redb",
-        std::process::id()
-    ));
-    if let Ok(store) = ProblemStore::open(&tmp) {
-        let _ = STORE.set(Arc::new(store));
-    }
+    STORE.get_or_init(|| {
+        let tmp = std::env::temp_dir().join(format!(
+            "rust-pad-test-problems-{}.redb",
+            std::process::id()
+        ));
+        Arc::new(ProblemStore::open(&tmp).expect("open the test problem log"))
+    });
 }
 
 /// Extracts a human-readable message from a panic payload.
@@ -222,6 +270,82 @@ pub fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn held_error() -> anyhow::Error {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("problems.redb");
+        let _first = ProblemStore::open(&path).unwrap();
+        ProblemStore::open(&path).unwrap_err()
+    }
+
+    #[test]
+    fn retry_while_held_elsewhere_opens_once_the_holder_lets_go() {
+        let mut attempts = 0;
+
+        let result = retry_while_held_elsewhere(
+            true,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(held_error())
+                } else {
+                    Ok(attempts)
+                }
+            },
+        );
+
+        assert_eq!(result.unwrap(), 3);
+    }
+
+    #[test]
+    fn retry_while_held_elsewhere_tries_once_without_retry() {
+        let mut attempts = 0;
+
+        let result = retry_while_held_elsewhere(
+            false,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || -> anyhow::Result<()> {
+                attempts += 1;
+                Err(held_error())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn retry_while_held_elsewhere_returns_other_errors_at_once() {
+        let mut attempts = 0;
+
+        let result = retry_while_held_elsewhere(
+            true,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || -> anyhow::Result<()> {
+                attempts += 1;
+                Err(anyhow::anyhow!("disk full"))
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn retry_while_held_elsewhere_gives_up_after_the_limit() {
+        let result = retry_while_held_elsewhere(
+            true,
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            || -> anyhow::Result<()> { Err(held_error()) },
+        );
+
+        assert!(rust_pad_config::is_held_elsewhere(&result.unwrap_err()));
+    }
 
     #[test]
     fn unread_count_or_zero_shows_zero_and_sets_the_flag_while_reads_fail() {

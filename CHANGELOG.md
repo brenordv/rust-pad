@@ -2,6 +2,12 @@
 
 ## [3.2.4]
 
+### Added
+- **Optional single instance.** With Settings → General → "Open files from new launches in this window" turned
+  on, launching rust-pad again (`rust-pad notes.txt`, `--new-file "text"`, or "Open with" in the file manager)
+  opens the files in the running window, brings it forward, and opens no second window. It is off by default
+  and works only with the standard data folder, not with `--portable`. See the README for its limits.
+
 ### Fixed
 - **Renaming a file in the workspace sidebar no longer leaves a copy under the old name.** If the file was open
   in a tab, the tab kept pointing at the old name, so the next save (or auto-save) wrote the old file back next

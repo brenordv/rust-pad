@@ -179,6 +179,9 @@ pub struct AppConfig {
     pub workspace_sidebar_width: f32,
     /// Whether hidden files/folders (names starting with `.`) are shown in the workspace tree.
     pub show_hidden_files: bool,
+    /// Whether a new launch hands its files and `--new-file` text to the
+    /// running window instead of opening its own window.
+    pub single_instance: bool,
     /// Window position/size from the last session; `None` until first saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_geometry: Option<WindowGeometry>,
@@ -219,6 +222,7 @@ impl Default for AppConfig {
             workspace_sidebar_visible: false,
             workspace_sidebar_width: 250.0,
             show_hidden_files: false,
+            single_instance: false,
             window_geometry: None,
             themes: all_builtin_themes(),
         }
@@ -249,6 +253,17 @@ impl AppConfig {
         let text = std::fs::read_to_string(path).ok()?;
         let config: Self = serde_json::from_str(&text).ok()?;
         config.window_geometry.filter(WindowGeometry::is_plausible)
+    }
+
+    /// Reads only the `single_instance` setting from `path`, as a pure read
+    /// like [`peek_window_geometry`](Self::peek_window_geometry). Returns
+    /// `false` when the file is missing, unreadable, or unparsable, or lacks
+    /// the field.
+    pub fn peek_single_instance(path: &std::path::Path) -> bool {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .is_some_and(|config| config.single_instance)
     }
 
     /// Loads config from `path` like [`load_or_create`](Self::load_or_create),
@@ -332,7 +347,10 @@ impl AppConfig {
     /// Saves config to `path` as pretty-printed JSON.
     ///
     /// Creates the parent directory if it does not exist and sets
-    /// restrictive permissions on it.
+    /// restrictive permissions on it. The JSON goes to a new sibling temp
+    /// file (owner-only on Unix) that is then renamed over the config, so a
+    /// reader never sees a half-written file. When `path` is a symlink, the
+    /// file it points to is replaced and the link is kept.
     pub fn save(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
         if let Some(parent) = path.parent() {
             if !parent.exists() {
@@ -341,9 +359,70 @@ impl AppConfig {
             }
         }
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, &json)?;
-        crate::permissions::set_owner_only_file_permissions(path);
-        Ok(())
+        let target = Self::save_target(path)?;
+        let temp = Self::save_temp_path(&target);
+        match std::fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let result = Self::write_new_private_file(&temp, json.as_bytes())
+            .and_then(|()| std::fs::rename(&temp, &target));
+        if result.is_err() {
+            // Best-effort: the save already failed; a leftover temp file only
+            // costs disk space and is removed by the next save.
+            if let Err(e) = std::fs::remove_file(&temp) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(error = %e, "Failed to remove a config temp file");
+                }
+            }
+        }
+        result
+    }
+
+    /// The file [`save`](Self::save) replaces: `path` itself, or the file it
+    /// links to when `path` is a symlink (created when the link dangles).
+    fn save_target(path: &std::path::Path) -> Result<PathBuf, std::io::Error> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(path) {
+                Ok(target) => Ok(target),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let link = std::fs::read_link(path)?;
+                    Ok(match path.parent() {
+                        Some(parent) => parent.join(link),
+                        None => link,
+                    })
+                }
+                Err(e) => Err(e),
+            },
+            Ok(_) => Ok(path.to_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The temp file [`save`](Self::save) writes before renaming it over
+    /// `path`: a sibling named after `path` and this process, so two windows
+    /// saving at once never share one.
+    fn save_temp_path(path: &std::path::Path) -> PathBuf {
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".{}.tmp", std::process::id()));
+        path.with_file_name(name)
+    }
+
+    /// Creates `path`, which must not exist yet, owner-only on Unix, and
+    /// writes `bytes` to it. Refusing an existing name means a symlink
+    /// planted there is never followed.
+    fn write_new_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)?.write_all(bytes)
     }
 
     /// Adds any built-in theme that is missing, so configs serialized by
@@ -1463,5 +1542,140 @@ mod tests {
         // Bypass save-time sanitize by writing the JSON directly.
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(AppConfig::peek_window_geometry(&path), None);
+    }
+
+    // ── single_instance and atomic save ─────────────────────────────
+
+    fn dir_entry_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn single_instance_defaults_to_off() {
+        assert!(!AppConfig::default().single_instance);
+    }
+
+    #[test]
+    fn peek_single_instance_reads_a_saved_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = AppConfig {
+            single_instance: true,
+            ..Default::default()
+        };
+        config.save(&path).unwrap();
+
+        assert!(AppConfig::peek_single_instance(&path));
+    }
+
+    #[test]
+    fn peek_single_instance_is_false_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        assert!(!AppConfig::peek_single_instance(&path));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn peek_single_instance_is_false_for_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{\"single_instance\": tru}").unwrap();
+
+        assert!(!AppConfig::peek_single_instance(&path));
+    }
+
+    #[test]
+    fn peek_single_instance_is_false_when_the_field_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"current_theme": "Dark"}"#).unwrap();
+
+        assert!(!AppConfig::peek_single_instance(&path));
+    }
+
+    #[test]
+    fn save_replaces_an_existing_config_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig::default().save(&path).unwrap();
+        let updated = AppConfig {
+            single_instance: true,
+            ..Default::default()
+        };
+
+        updated.save(&path).unwrap();
+
+        assert!(AppConfig::peek_single_instance(&path));
+        assert_eq!(dir_entry_names(dir.path()), vec!["config.json".to_string()]);
+    }
+
+    #[test]
+    fn save_replaces_a_stale_temp_file_left_by_an_earlier_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(AppConfig::save_temp_path(&path), b"stale").unwrap();
+
+        AppConfig::default().save(&path).unwrap();
+
+        assert_eq!(dir_entry_names(dir.path()), vec!["config.json".to_string()]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<AppConfig>(&saved).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_a_symlink_keeps_the_link_and_updates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.json");
+        let link = dir.path().join("config.json");
+        AppConfig::default().save(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let updated = AppConfig {
+            single_instance: true,
+            ..Default::default()
+        };
+
+        updated.save(&link).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(AppConfig::peek_single_instance(&target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_a_dangling_symlink_creates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.json");
+        std::os::unix::fs::symlink("real.json", &link).unwrap();
+
+        AppConfig::default().save(&link).unwrap();
+
+        assert!(dir.path().join("real.json").is_file());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn save_onto_a_directory_fails_and_removes_its_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::create_dir(&path).unwrap();
+
+        let result = AppConfig::default().save(&path);
+
+        assert!(result.is_err());
+        assert_eq!(dir_entry_names(dir.path()), vec!["config.json".to_string()]);
     }
 }

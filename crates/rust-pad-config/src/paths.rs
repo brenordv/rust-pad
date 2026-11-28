@@ -54,6 +54,13 @@ pub fn app_data_dir() -> PathBuf {
         })
 }
 
+/// Returns `dirs::data_dir() / rust-pad/`, or `None` when the platform has
+/// no data directory. Unlike [`app_data_dir`], it never falls back to the
+/// executable directory.
+pub fn platform_data_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join(APP_DIR_NAME))
+}
+
 /// Returns the full path for the config JSON file.
 pub fn config_file_path() -> PathBuf {
     app_config_dir().join(CONFIG_FILE_NAME)
@@ -278,6 +285,14 @@ mod tests {
         let dir = app_data_dir();
         assert!(!dir.as_os_str().is_empty());
         assert!(dir.ends_with(APP_DIR_NAME) || dir == exe_dir());
+    }
+
+    #[test]
+    fn platform_data_dir_is_the_platform_data_dir_joined_with_the_app_dir() {
+        assert_eq!(
+            platform_data_dir(),
+            dirs::data_dir().map(|d| d.join(APP_DIR_NAME))
+        );
     }
 
     #[test]

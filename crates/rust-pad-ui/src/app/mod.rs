@@ -15,6 +15,7 @@ mod external_change_dialog;
 mod file_dialog_state;
 mod file_ops;
 mod find_results;
+mod instance_requests;
 mod live_monitor;
 mod menu_bar;
 mod pass_trace;
@@ -24,6 +25,7 @@ mod recent_files;
 pub mod resolved_theme;
 mod search;
 mod settings_dialog;
+mod settings_persist;
 mod shortcuts;
 mod split;
 mod status_bar;
@@ -86,7 +88,7 @@ fn display_path(path: &Path) -> String {
 }
 
 /// Arguments passed from the command line to the application.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct StartupArgs {
     /// File paths to open on startup.
     pub files: Vec<PathBuf>,
@@ -99,6 +101,11 @@ pub struct StartupArgs {
     /// first-frame off-screen correction so it never yanks a window the OS
     /// placed itself.
     pub restored_position: bool,
+    /// This window's single-instance role, decided by the launch.
+    pub instance: crate::single_instance::InstanceRole,
+    /// The platform instance directory, or `None` in portable mode or
+    /// without a platform data directory.
+    pub instance_dir: Option<PathBuf>,
 }
 
 /// Which color theme to use.
@@ -352,6 +359,15 @@ pub struct App {
     /// Whether the poll already warned about a failing scheme detection
     /// (warn-once, not per poll).
     system_theme_poll_warned: bool,
+    /// The platform instance directory, or `None` in portable mode or
+    /// without a platform data directory.
+    instance_dir: Option<PathBuf>,
+    /// Launches handed over by the inbox reader, applied in order once no
+    /// modal dialog is open.
+    pending_requests: std::collections::VecDeque<crate::single_instance::Delivery>,
+    /// This window's single-instance role. Declared last so the instance
+    /// lock it may hold is dropped after every store this struct owns.
+    instance: crate::single_instance::InstanceRole,
 }
 
 #[derive(Debug, Default)]
@@ -489,7 +505,10 @@ impl App {
     }
 
     /// Creates a new application instance.
-    pub fn new(cc: &eframe::CreationContext<'_>, args: StartupArgs) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut args: StartupArgs) -> Self {
+        let instance = std::mem::take(&mut args.instance);
+        let instance_dir = args.instance_dir.take();
+        Self::report_single_instance_fallback(&instance);
         // Disable egui's built-in keyboard zoom so Ctrl+/- only affects the editor text
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
@@ -694,6 +713,9 @@ impl App {
             last_system_theme_poll: Instant::now(),
             system_theme_applied: system_theme_applied.clone(),
             system_theme_poll_warned: false,
+            instance_dir,
+            pending_requests: std::collections::VecDeque::new(),
+            instance,
         };
 
         // Reapply persisted split-view layout once the App is fully built.
@@ -1726,7 +1748,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.guard_unpersisted_close(ctx);
+        self.instance_tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2002,48 +2024,7 @@ impl eframe::App for App {
         // used by the periodic autosave and post-restore snapshot.
         self.run_session_snapshot(true);
 
-        let config = AppConfig {
-            current_theme: self.theme_ctrl.theme_mode.0.clone(),
-            current_zoom_level: self.theme_ctrl.default_zoom_level,
-            max_zoom_level: self.theme_ctrl.max_zoom_level,
-            word_wrap: self.word_wrap,
-            show_special_chars: self.show_special_chars,
-            show_line_numbers: self.show_line_numbers,
-            show_breadcrumb: self.show_breadcrumb,
-            restore_open_files: self.restore_open_files,
-            show_full_path_in_title: self.show_full_path_in_title,
-            font_size: self.theme_ctrl.theme.font_size,
-            default_extension: self.file_dialog.default_extension.clone(),
-            default_line_ending: self.tabs.default_line_ending.as_config_str().to_string(),
-            remember_last_folder: self.file_dialog.remember_last_folder,
-            default_work_folder: self.file_dialog.default_work_folder.clone(),
-            last_used_folder: self
-                .file_dialog
-                .last_used_folder
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            auto_save_enabled: self.auto_save.enabled,
-            auto_save_interval_secs: self.auto_save.interval_secs,
-            recent_files_enabled: self.recent_files.enabled,
-            recent_files_max_count: self.recent_files.max_count,
-            recent_files_cleanup: self.recent_files.cleanup,
-            recent_files: self.recent_files.to_config_strings(),
-            max_file_size_mb: self.max_file_size_bytes.map_or(0, |b| b / (1024 * 1024)),
-            copy_contents_warning_mb: self.copy_contents_warning_bytes / (1024 * 1024),
-            copy_contents_max_mb: self
-                .copy_contents_max_bytes
-                .map_or(0, |b| b / (1024 * 1024)),
-            session_content_max_kb: self.session_content_max_kb,
-            print_show_line_numbers: self.print_show_line_numbers,
-            sync_scroll_enabled: self.sync_scroll_enabled,
-            sync_scroll_horizontal: self.sync_scroll_horizontal,
-            workspace_sidebar_visible: self.workspace_sidebar.visible,
-            workspace_sidebar_width: self.workspace_sidebar.width,
-            show_hidden_files: self.workspace_sidebar.show_hidden,
-            window_geometry: self.exit_window_geometry(),
-            themes: self.theme_ctrl.available_themes.clone(),
-        };
+        let config = self.current_config();
         if self.config_save_blocked {
             tracing::warn!("Config save suppressed: broken settings file could not be moved aside");
         } else if let Err(e) = config.save(&self.config_path) {
@@ -2329,6 +2310,9 @@ mod tests {
             last_system_theme_poll: Instant::now(),
             system_theme_applied: String::new(),
             system_theme_poll_warned: false,
+            instance_dir: None,
+            pending_requests: std::collections::VecDeque::new(),
+            instance: crate::single_instance::InstanceRole::Standalone,
         }
     }
 
