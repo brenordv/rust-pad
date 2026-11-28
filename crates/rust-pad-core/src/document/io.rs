@@ -13,7 +13,9 @@ use crate::encoding::{
     apply_line_ending, decode_bytes, detect_encoding, detect_line_ending, encode_string,
     normalize_line_endings,
 };
-use crate::history::{doc_id_for_path, HistoryConfig, PersistenceLayer, UndoManager};
+use crate::history::{
+    content_fingerprint, doc_id_for_path, HistoryConfig, PersistenceLayer, UndoManager,
+};
 use crate::indent::detect_indent;
 
 use super::{Document, LineChangeState, ScrollbarDrag};
@@ -97,8 +99,11 @@ impl Document {
 
         let history = match persistence {
             Some((pl, config)) => {
+                // File name only: full paths carry the user's directory layout.
+                let _span = tracing::info_span!("history", file = %title).entered();
                 let doc_id = doc_id_for_path(path);
-                UndoManager::load_or_new(doc_id, config.clone(), Some(pl))
+                let fingerprint = content_fingerprint([text.as_str()]);
+                UndoManager::load_or_new(doc_id, config.clone(), Some(pl), fingerprint)
                     .context("failed to load undo history")?
             }
             None => UndoManager::in_memory(),
@@ -264,6 +269,8 @@ impl Document {
         let line_ending = detect_line_ending(&raw_text);
         let text = normalize_line_endings(&raw_text);
 
+        // Undo history describes the text being replaced, not the reloaded one.
+        self.history.reset();
         self.buffer = TextBuffer::from(text.as_str());
         self.encoding = encoding;
         self.line_ending = line_ending;
@@ -275,7 +282,8 @@ impl Document {
         Ok(())
     }
 
-    /// Flushes the undo history to disk.
+    /// Flushes the undo history to disk, recorded against a fingerprint of
+    /// the current text.
     ///
     /// No-op if using in-memory-only history.
     ///
@@ -283,7 +291,8 @@ impl Document {
     ///
     /// Returns an error if the disk write fails.
     pub fn flush_history(&mut self) -> Result<()> {
-        self.history.flush()
+        self.history
+            .flush(|| content_fingerprint(self.buffer.rope().chunks()))
     }
 
     /// Deletes all persisted undo history for this document.
@@ -585,5 +594,130 @@ mod tests {
         assert_eq!(doc.buffer.to_string(), "small");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ── persisted undo history ─────────────────────────────────────────
+
+    /// Opens a history database in `dir` with an explicit config, so tests
+    /// never read the environment or platform data directories.
+    fn history_store(dir: &Path) -> (Arc<PersistenceLayer>, HistoryConfig) {
+        let config = HistoryConfig {
+            hot_capacity: 50,
+            max_history_depth: 500,
+            group_timeout_ms: 500,
+            data_dir: dir.to_path_buf(),
+        };
+        (PersistenceLayer::open(dir).unwrap(), config)
+    }
+
+    fn open_persistent(
+        path: &Path,
+        pl: &Arc<PersistenceLayer>,
+        config: &HistoryConfig,
+    ) -> Document {
+        Document::open_with_persistence(path, Arc::clone(pl), config).unwrap()
+    }
+
+    #[test]
+    fn reopened_file_with_new_content_ignores_old_undo_history() {
+        let files = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (pl, config) = history_store(data.path());
+        let path = files.path().join("notes.md");
+        std::fs::write(&path, "hello").unwrap();
+        let mut doc = open_persistent(&path, &pl, &config);
+        doc.insert_text("X");
+        doc.flush_history().unwrap();
+        drop(doc);
+        std::fs::write(&path, "unrelated").unwrap();
+
+        let mut reopened = open_persistent(&path, &pl, &config);
+        reopened.undo();
+
+        assert_eq!(reopened.buffer.to_string(), "unrelated");
+    }
+
+    #[test]
+    fn file_created_at_renamed_files_old_path_ignores_its_history() {
+        let files = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (pl, config) = history_store(data.path());
+        let old_path = files.path().join("notes.md");
+        std::fs::write(&old_path, "draft").unwrap();
+        let mut doc = open_persistent(&old_path, &pl, &config);
+        doc.insert_text("A");
+        doc.save().unwrap();
+        doc.flush_history().unwrap();
+        let new_path = files.path().join("ideas.md");
+        std::fs::rename(&old_path, &new_path).unwrap();
+        doc.file_path = Some(new_path);
+        doc.history.force_group_break();
+        doc.insert_text("B");
+        doc.flush_history().unwrap();
+        drop(doc);
+        std::fs::write(&old_path, "fresh").unwrap();
+
+        let mut newcomer = open_persistent(&old_path, &pl, &config);
+        newcomer.undo();
+
+        assert_eq!(newcomer.buffer.to_string(), "fresh");
+    }
+
+    #[test]
+    fn undone_edit_is_not_undoable_after_reopen() {
+        let files = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (pl, config) = history_store(data.path());
+        let path = files.path().join("notes.md");
+        std::fs::write(&path, "abc").unwrap();
+        let mut doc = open_persistent(&path, &pl, &config);
+        doc.insert_text("1");
+        doc.history.force_group_break();
+        doc.insert_text("2");
+        doc.flush_history().unwrap();
+        doc.undo();
+        doc.save().unwrap();
+        doc.flush_history().unwrap();
+        drop(doc);
+
+        let mut reopened = open_persistent(&path, &pl, &config);
+        reopened.undo();
+        reopened.undo();
+
+        assert_eq!(reopened.buffer.to_string(), "abc");
+    }
+
+    #[test]
+    fn reload_from_disk_discards_undo_history() {
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("notes.md");
+        std::fs::write(&path, "one").unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        doc.insert_text("X");
+        std::fs::write(&path, "two").unwrap();
+        doc.reload_from_disk(None).unwrap();
+
+        doc.undo();
+
+        assert_eq!(doc.buffer.to_string(), "two");
+    }
+
+    #[test]
+    fn reopened_crlf_file_with_same_content_keeps_undo_history() {
+        let files = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (pl, config) = history_store(data.path());
+        let path = files.path().join("notes.md");
+        std::fs::write(&path, "a\r\nb").unwrap();
+        let mut doc = open_persistent(&path, &pl, &config);
+        doc.insert_text("X");
+        doc.save().unwrap();
+        doc.flush_history().unwrap();
+        drop(doc);
+
+        let mut reopened = open_persistent(&path, &pl, &config);
+        reopened.undo();
+
+        assert_eq!(reopened.buffer.to_string(), "a\nb");
     }
 }

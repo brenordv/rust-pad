@@ -3,7 +3,6 @@
 /// Recent edits are kept in memory (hot cache). When the hot cache exceeds
 /// capacity, older groups are spilled to disk. On undo past the hot cache,
 /// groups are loaded from disk transparently.
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +10,22 @@ use anyhow::{Context, Result};
 
 use crate::config::HistoryConfig;
 use crate::operation::{EditGroup, EditOperation};
-use crate::persistence::PersistenceLayer;
+use crate::persistence::{Lease, PersistenceLayer};
+
+/// Leases `doc_id` on `layer`, or returns `None` (and logs) when another live
+/// manager already holds it, in which case the caller keeps its history in
+/// memory only.
+fn lease_or_log(layer: &Arc<PersistenceLayer>, doc_id: &str) -> Option<Lease> {
+    let lease = layer.try_lease(doc_id);
+    if lease.is_none() {
+        tracing::info!(
+            doc_id,
+            reason = "key_in_use",
+            "Keeping undo history in memory only"
+        );
+    }
+    lease
+}
 
 /// Manages undo/redo history for a single document.
 ///
@@ -33,12 +47,17 @@ pub struct UndoManager {
     last_edit_time: Option<Instant>,
     /// Configuration parameters.
     config: HistoryConfig,
-    /// Optional disk persistence (None = in-memory only).
-    persistence: Option<Arc<PersistenceLayer>>,
+    /// Leased disk persistence (None = in-memory only).
+    persistence: Option<Lease>,
     /// Whether in-memory state has changed since the last flush.
     dirty: bool,
     /// Number of groups on disk that are NOT in the hot cache.
     cold_count: usize,
+    /// One past the seq of the newest group that lives only on disk; 0 when
+    /// there is no cold tier. Stored groups below it are the cold tier.
+    cold_end_seq: u64,
+    /// Whether the last spill attempt failed, so a run of failures warns once.
+    spill_failing: bool,
 }
 
 impl std::fmt::Debug for UndoManager {
@@ -51,6 +70,7 @@ impl std::fmt::Debug for UndoManager {
             .field("recording", &self.recording)
             .field("dirty", &self.dirty)
             .field("cold_count", &self.cold_count)
+            .field("cold_end_seq", &self.cold_end_seq)
             .finish()
     }
 }
@@ -59,12 +79,20 @@ impl UndoManager {
     /// Creates a new empty UndoManager.
     ///
     /// Pass `persistence: None` for in-memory-only mode (useful in tests
-    /// or for documents that don't need disk persistence).
+    /// or for documents that don't need disk persistence). When another
+    /// live manager on the same layer already holds `doc_id`, this one is
+    /// in-memory only too.
     pub fn new(
         doc_id: String,
         config: HistoryConfig,
         persistence: Option<Arc<PersistenceLayer>>,
     ) -> Self {
+        let lease = persistence.and_then(|layer| lease_or_log(&layer, &doc_id));
+        Self::fresh(doc_id, config, lease)
+    }
+
+    /// An empty manager over `persistence` (None = in-memory only).
+    fn fresh(doc_id: String, config: HistoryConfig, persistence: Option<Lease>) -> Self {
         Self {
             hot_undo: Vec::new(),
             redo_stack: Vec::new(),
@@ -76,6 +104,8 @@ impl UndoManager {
             persistence,
             dirty: false,
             cold_count: 0,
+            cold_end_seq: 0,
+            spill_failing: false,
         }
     }
 
@@ -86,10 +116,18 @@ impl UndoManager {
         Self::new(String::from("test"), HistoryConfig::default(), None)
     }
 
-    /// Loads existing history from disk, or creates a fresh manager.
+    /// Loads stored history for the document whose text fingerprints to
+    /// `content_fingerprint`, or creates a fresh manager.
     ///
-    /// Reads stored edit groups into the hot cache and restores the
-    /// sequence counter. If no history exists on disk, behaves like `new()`.
+    /// Stored groups load only when the document's last flush recorded this
+    /// same fingerprint and the stored sequence counter it was written with.
+    /// Otherwise the stored history describes other text and is ignored
+    /// (logged as `content_mismatch`), or can't be verified (`unverified`: no
+    /// fingerprint record, as left by a build that predates fingerprints, a
+    /// crash between a spill and the next flush, or an older build's writes).
+    /// An ignored history is replaced by this manager's first write. When
+    /// another live manager on the same layer holds `doc_id`, the manager is
+    /// in-memory only and reads nothing.
     ///
     /// # Errors
     ///
@@ -98,41 +136,62 @@ impl UndoManager {
         doc_id: String,
         config: HistoryConfig,
         persistence: Option<Arc<PersistenceLayer>>,
+        content_fingerprint: u64,
     ) -> Result<Self> {
-        let (hot_undo, next_seq, cold_count) = match &persistence {
-            Some(pl) => {
-                let stored_seq = pl
-                    .load_meta(&doc_id)
-                    .context("Failed to load document metadata")?;
+        let Some(lease) = persistence.and_then(|layer| lease_or_log(&layer, &doc_id)) else {
+            return Ok(Self::fresh(doc_id, config, None));
+        };
+        let layer = lease.layer();
+        let stored_seq = layer
+            .load_meta(&doc_id)
+            .context("Failed to load document metadata")?;
+        let stored_fingerprint = layer
+            .load_fingerprint(&doc_id)
+            .context("Failed to load content fingerprint")?;
 
-                match stored_seq {
-                    Some(seq) => {
-                        let all_groups = pl
-                            .read_groups(&doc_id)
-                            .context("Failed to load history from disk")?;
-                        let total = all_groups.len();
-                        let skip = total.saturating_sub(config.hot_capacity);
-                        let hot: Vec<EditGroup> = all_groups.into_iter().skip(skip).collect();
-                        let cold = total.saturating_sub(hot.len());
-                        (hot, seq, cold)
-                    }
-                    None => (Vec::new(), 0, 0),
-                }
+        let verified_seq = match (stored_seq, stored_fingerprint) {
+            (Some(seq), Some(record)) if record == (seq, content_fingerprint) => Some(seq),
+            (None, None) => None,
+            (Some(seq), Some((recorded_seq, _))) if recorded_seq == seq => {
+                tracing::info!(
+                    doc_id = %doc_id,
+                    reason = "content_mismatch",
+                    "Ignoring stored undo history"
+                );
+                None
             }
-            None => (Vec::new(), 0, 0),
+            _ => {
+                tracing::info!(
+                    doc_id = %doc_id,
+                    reason = "unverified",
+                    "Ignoring stored undo history"
+                );
+                None
+            }
+        };
+        let Some(next_seq) = verified_seq else {
+            return Ok(Self::fresh(doc_id, config, Some(lease)));
+        };
+
+        let all_groups = layer
+            .read_groups(&doc_id)
+            .context("Failed to load history from disk")?;
+        let total = all_groups.len();
+        let skip = total.saturating_sub(config.hot_capacity);
+        let hot_undo: Vec<EditGroup> = all_groups.into_iter().skip(skip).collect();
+        let cold_count = total - hot_undo.len();
+        let cold_end_seq = if cold_count > 0 {
+            hot_undo.first().map_or(next_seq, |g| g.seq)
+        } else {
+            0
         };
 
         Ok(Self {
             hot_undo,
-            redo_stack: Vec::new(),
             next_seq,
-            doc_id,
-            recording: true,
-            last_edit_time: None,
-            config,
-            persistence,
-            dirty: false,
             cold_count,
+            cold_end_seq,
+            ..Self::fresh(doc_id, config, Some(lease))
         })
     }
 
@@ -178,8 +237,20 @@ impl UndoManager {
         // Enforce capacity limits
         if self.persistence.is_some() {
             if self.hot_undo.len() > self.config.hot_capacity {
-                if let Err(e) = self.maybe_spill() {
-                    tracing::warn!("Failed to spill history to disk: {e}");
+                match self.maybe_spill() {
+                    Ok(()) => self.spill_failing = false,
+                    Err(e) => {
+                        // The groups stay in memory and the spill is retried
+                        // on later records; warn once per run of failures.
+                        if !self.spill_failing {
+                            tracing::warn!(
+                                doc_id = %self.doc_id,
+                                error = %e,
+                                "Failed to spill history to disk"
+                            );
+                        }
+                        self.spill_failing = true;
+                    }
                 }
             }
         } else if self.hot_undo.len() > self.config.max_history_depth {
@@ -250,38 +321,61 @@ impl UndoManager {
     ///
     /// Returns an error if disk cleanup fails.
     pub fn clear(&mut self) -> Result<()> {
+        self.reset();
+
+        if let Some(lease) = &self.persistence {
+            lease
+                .layer()
+                .delete_document(&self.doc_id)
+                .context("Failed to clear history from disk")?;
+        }
+        Ok(())
+    }
+
+    /// Forgets all history in memory and writes nothing.
+    ///
+    /// Stored history is left as it was: it loads only for the text its
+    /// fingerprint describes, and the next write from this manager, which
+    /// then starts again at seq 0, replaces it.
+    pub fn reset(&mut self) {
         self.hot_undo.clear();
         self.redo_stack.clear();
         self.next_seq = 0;
         self.last_edit_time = None;
         self.dirty = false;
         self.cold_count = 0;
-
-        if let Some(pl) = &self.persistence {
-            pl.delete_document(&self.doc_id)
-                .context("Failed to clear history from disk")?;
-        }
-        Ok(())
+        self.cold_end_seq = 0;
     }
 
     /// Flushes in-memory history to disk.
     ///
     /// Called periodically, on document save, and on application shutdown.
     /// No-op if the manager is in-memory-only or nothing has changed.
+    /// After a flush the stored groups are exactly the cold tier plus the
+    /// undo stack, so undone groups are no longer stored, and
+    /// `content_fingerprint()`, the fingerprint of the text the undo stack
+    /// leads to, is recorded with the sequence counter. The closure runs only
+    /// when something is written.
     ///
     /// # Errors
     ///
     /// Returns an error if the disk write fails.
-    pub fn flush(&mut self) -> Result<()> {
+    pub fn flush(&mut self, content_fingerprint: impl FnOnce() -> u64) -> Result<()> {
         if !self.dirty {
             return Ok(());
         }
 
-        if let Some(pl) = &self.persistence {
-            pl.write_groups(&self.doc_id, &self.hot_undo)
+        if let Some(lease) = &self.persistence {
+            lease
+                .layer()
+                .replace_groups_from(
+                    &self.doc_id,
+                    self.cold_end_seq,
+                    &self.hot_undo,
+                    self.next_seq,
+                    Some(content_fingerprint()),
+                )
                 .context("Failed to flush history to disk")?;
-            pl.save_meta(&self.doc_id, self.next_seq)
-                .context("Failed to save history metadata")?;
             self.dirty = false;
         }
         Ok(())
@@ -299,8 +393,13 @@ impl UndoManager {
     }
 
     /// Spills the oldest half of the hot cache to disk.
+    ///
+    /// The groups leave memory only once they are stored, so a failed write
+    /// leaves the hot cache and the cold tier as they were. The spill also
+    /// drops the stored content fingerprint: the stored groups may now run
+    /// past the last flush, so until the next flush they can't be verified.
     fn maybe_spill(&mut self) -> Result<()> {
-        let Some(pl) = &self.persistence else {
+        let Some(lease) = &self.persistence else {
             return Ok(());
         };
 
@@ -309,10 +408,21 @@ impl UndoManager {
             return Ok(());
         }
 
-        let to_spill: Vec<EditGroup> = self.hot_undo.drain(..spill_count).collect();
-        pl.write_groups(&self.doc_id, &to_spill)
+        let to_spill = &self.hot_undo[..spill_count];
+        lease
+            .layer()
+            .replace_groups_from(
+                &self.doc_id,
+                self.cold_end_seq,
+                to_spill,
+                self.next_seq,
+                None,
+            )
             .context("Failed to spill groups to disk")?;
+        let spilled_end = to_spill.last().map_or(self.cold_end_seq, |g| g.seq + 1);
+        self.hot_undo.drain(..spill_count);
         self.cold_count += spill_count;
+        self.cold_end_seq = spilled_end;
 
         // Enforce max history depth by evicting oldest from cold.
         // Reserve room for hot_capacity items so that between spills
@@ -323,41 +433,35 @@ impl UndoManager {
             .saturating_sub(self.config.hot_capacity);
         if self.cold_count > desired_cold {
             let excess = self.cold_count - desired_cold;
-            let evicted = pl
+            let evicted = lease
+                .layer()
                 .evict_oldest(&self.doc_id, excess)
                 .context("Failed to evict old history")?;
             self.cold_count = self.cold_count.saturating_sub(evicted);
         }
-
-        pl.save_meta(&self.doc_id, self.next_seq)
-            .context("Failed to save metadata after spill")?;
         Ok(())
     }
 
-    /// Loads groups from cold storage into the hot cache.
+    /// Loads the cold tier into the hot cache.
     ///
-    /// Called when hot cache is empty and the user attempts to undo.
+    /// Called when hot cache is empty and the user attempts to undo. Reads
+    /// only stored groups below `cold_end_seq`: anything stored above it is
+    /// a stale copy of groups that were hot (some since undone), never cold.
     fn load_from_cold(&mut self) -> Result<()> {
         if self.cold_count == 0 {
             return Ok(());
         }
 
-        let Some(pl) = &self.persistence else {
+        let Some(lease) = &self.persistence else {
             return Ok(());
         };
 
-        let groups = pl
-            .read_groups(&self.doc_id)
+        self.hot_undo = lease
+            .layer()
+            .read_cold_groups(&self.doc_id, self.cold_end_seq)
             .context("Failed to load groups from cold storage")?;
-
-        // Filter out groups that are currently in the redo stack
-        // (they were flushed to disk before being undone)
-        let redo_seqs: HashSet<u64> = self.redo_stack.iter().map(|g| g.seq).collect();
-        self.hot_undo = groups
-            .into_iter()
-            .filter(|g| !redo_seqs.contains(&g.seq))
-            .collect();
         self.cold_count = 0;
+        self.cold_end_seq = 0;
 
         Ok(())
     }
@@ -558,7 +662,7 @@ mod tests {
 
         mgr.force_group_break();
         mgr.record(make_op(0, "hello", ""));
-        mgr.flush().expect("flush");
+        mgr.flush(|| 0).expect("flush");
 
         let groups = pl.read_groups("test-doc").expect("read");
         assert_eq!(groups.len(), 1);
@@ -571,7 +675,7 @@ mod tests {
         let (mut mgr, _pl) = persistent_manager(dir.path());
 
         // No edits = not dirty
-        mgr.flush().expect("flush");
+        mgr.flush(|| 0).expect("flush");
         // Should succeed without error
     }
 
@@ -634,14 +738,14 @@ mod tests {
             mgr.record(make_op(0, "first", ""));
             mgr.force_group_break();
             mgr.record(make_op(5, "second", ""));
-            mgr.flush().expect("flush");
+            mgr.flush(|| 0).expect("flush");
         }
 
         // Load from disk
         {
             let pl = PersistenceLayer::open(dir.path()).expect("reopen");
             let config = small_config();
-            let mut mgr = UndoManager::load_or_new("restore-doc".to_string(), config, Some(pl))
+            let mut mgr = UndoManager::load_or_new("restore-doc".to_string(), config, Some(pl), 0)
                 .expect("load");
 
             assert!(mgr.can_undo());
@@ -662,7 +766,8 @@ mod tests {
         let pl = PersistenceLayer::open(dir.path()).expect("open");
         let config = small_config();
 
-        let mgr = UndoManager::load_or_new("new-doc".to_string(), config, Some(pl)).expect("load");
+        let mgr =
+            UndoManager::load_or_new("new-doc".to_string(), config, Some(pl), 0).expect("load");
 
         assert!(!mgr.can_undo());
         assert!(!mgr.can_redo());
@@ -675,7 +780,7 @@ mod tests {
 
         mgr.force_group_break();
         mgr.record(make_op(0, "data", ""));
-        mgr.flush().expect("flush");
+        mgr.flush(|| 0).expect("flush");
 
         assert_eq!(pl.count_groups("test-doc").expect("count"), 1);
 
@@ -720,7 +825,7 @@ mod tests {
         }
 
         // Flush so everything is on disk
-        mgr.flush().expect("flush");
+        mgr.flush(|| 0).expect("flush");
 
         // Undo the hot groups (moves them to redo)
         let hot_count = mgr.hot_undo.len();
@@ -763,13 +868,268 @@ mod tests {
         mgr_b.force_group_break();
         mgr_b.record(make_op(0, "beta", ""));
 
-        mgr_a.flush().expect("flush a");
-        mgr_b.flush().expect("flush b");
+        mgr_a.flush(|| 0).expect("flush a");
+        mgr_b.flush(|| 0).expect("flush b");
 
         // Delete doc-a, doc-b should be unaffected
         mgr_a.delete_history().expect("delete a");
 
         assert!(!mgr_a.can_undo());
         assert!(mgr_b.can_undo());
+    }
+
+    // --- Stored history integrity ---
+
+    fn record_groups(mgr: &mut UndoManager, prefix: &str, count: usize) {
+        for i in 0..count {
+            mgr.force_group_break();
+            mgr.record(make_op(i, &format!("{prefix}{i}"), ""));
+        }
+    }
+
+    fn undo_all(mgr: &mut UndoManager) -> Vec<String> {
+        std::iter::from_fn(|| mgr.undo())
+            .map(|ops| ops[0].inserted.clone())
+            .collect()
+    }
+
+    #[test]
+    fn cold_load_never_returns_an_undone_then_discarded_group() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, _pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 6);
+        mgr.flush(|| 0).expect("flush");
+        mgr.undo();
+        mgr.force_group_break();
+        mgr.record(make_op(9, "x", ""));
+        for _ in 0..3 {
+            mgr.undo();
+        }
+
+        let ops = mgr.undo().expect("cold undo");
+
+        assert_eq!(ops[0].inserted, "g2");
+    }
+
+    #[test]
+    fn two_managers_on_one_key_keep_their_histories_apart() {
+        let dir = TempDir::new().expect("create temp dir");
+        let pl = PersistenceLayer::open(dir.path()).expect("open db");
+        let mut first =
+            UndoManager::new("shared".to_string(), small_config(), Some(Arc::clone(&pl)));
+        record_groups(&mut first, "a", 6);
+        let mut second = UndoManager::load_or_new(
+            "shared".to_string(),
+            small_config(),
+            Some(Arc::clone(&pl)),
+            0,
+        )
+        .expect("load");
+        record_groups(&mut second, "b", 1);
+        second.flush(|| 0).expect("flush");
+
+        let undone = undo_all(&mut first);
+
+        assert_eq!(undone, ["a5", "a4", "a3", "a2", "a1", "a0"]);
+    }
+
+    #[test]
+    fn manager_on_a_leased_key_has_nothing_to_undo() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut holder, pl) = persistent_manager(dir.path());
+        record_groups(&mut holder, "g", 8);
+        holder.flush(|| 0).expect("flush");
+
+        let second = UndoManager::load_or_new("test-doc".to_string(), small_config(), Some(pl), 0)
+            .expect("load");
+
+        assert!(!second.can_undo());
+    }
+
+    #[test]
+    fn dropping_the_leaseholder_frees_the_key() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (holder, pl) = persistent_manager(dir.path());
+        drop(holder);
+        let mut next = UndoManager::new(
+            "test-doc".to_string(),
+            small_config(),
+            Some(Arc::clone(&pl)),
+        );
+        record_groups(&mut next, "g", 1);
+
+        next.flush(|| 0).expect("flush");
+
+        assert_eq!(pl.count_groups("test-doc").expect("count"), 1);
+    }
+
+    #[test]
+    fn failed_load_leaves_the_key_leasable() {
+        let dir = TempDir::new().expect("create temp dir");
+        let pl = PersistenceLayer::open(dir.path()).expect("open db");
+        pl.break_table_for_tests("meta");
+        let failed =
+            UndoManager::load_or_new("doc".to_string(), small_config(), Some(Arc::clone(&pl)), 0);
+        assert!(failed.is_err());
+
+        let lease = pl.try_lease("doc");
+
+        assert!(lease.is_some());
+    }
+
+    #[test]
+    fn load_with_a_different_fingerprint_starts_fresh() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 2);
+        mgr.flush(|| 1).expect("flush");
+        drop(mgr);
+
+        let reloaded =
+            UndoManager::load_or_new("test-doc".to_string(), small_config(), Some(pl), 2)
+                .expect("load");
+
+        assert!(!reloaded.can_undo());
+    }
+
+    #[test]
+    fn fingerprint_row_from_another_seq_reads_unverified() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 2);
+        mgr.flush(|| 5).expect("flush");
+        drop(mgr);
+        pl.save_meta("test-doc", 3).expect("save meta");
+
+        let reloaded =
+            UndoManager::load_or_new("test-doc".to_string(), small_config(), Some(pl), 5)
+                .expect("load");
+
+        assert!(!reloaded.can_undo());
+    }
+
+    #[test]
+    fn fresh_manager_after_a_mismatch_stays_persistent() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "old", 3);
+        mgr.flush(|| 1).expect("flush");
+        drop(mgr);
+        let mut fresh = UndoManager::load_or_new(
+            "test-doc".to_string(),
+            small_config(),
+            Some(Arc::clone(&pl)),
+            2,
+        )
+        .expect("load");
+        record_groups(&mut fresh, "new", 1);
+
+        fresh.flush(|| 2).expect("flush");
+
+        assert_eq!(pl.count_groups("test-doc").expect("count"), 1);
+    }
+
+    #[test]
+    fn flush_after_undo_stores_only_the_undo_stack() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 3);
+        mgr.flush(|| 0).expect("flush");
+        mgr.undo();
+
+        mgr.flush(|| 0).expect("flush");
+
+        assert_eq!(pl.count_groups("test-doc").expect("count"), 2);
+    }
+
+    #[test]
+    fn flush_with_everything_undone_stores_no_groups() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 2);
+        mgr.flush(|| 0).expect("flush");
+        undo_all(&mut mgr);
+
+        mgr.flush(|| 0).expect("flush");
+
+        assert_eq!(pl.count_groups("test-doc").expect("count"), 0);
+    }
+
+    #[test]
+    fn flush_after_a_split_load_keeps_the_cold_groups() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 8);
+        mgr.flush(|| 0).expect("flush");
+        drop(mgr);
+        let mut reloaded = UndoManager::load_or_new(
+            "test-doc".to_string(),
+            small_config(),
+            Some(Arc::clone(&pl)),
+            0,
+        )
+        .expect("load");
+        reloaded.undo();
+
+        reloaded.flush(|| 0).expect("flush");
+
+        assert_eq!(pl.count_groups("test-doc").expect("count"), 7);
+    }
+
+    #[test]
+    fn spill_removes_the_fingerprint_row() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 3);
+        mgr.flush(|| 9).expect("flush");
+
+        record_groups(&mut mgr, "h", 3);
+
+        assert_eq!(pl.load_fingerprint("test-doc").expect("load"), None);
+    }
+
+    #[test]
+    fn flush_after_a_spill_restores_the_fingerprint_row() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 6);
+
+        mgr.flush(|| 9).expect("flush");
+
+        assert_eq!(pl.load_fingerprint("test-doc").expect("load"), Some((6, 9)));
+    }
+
+    #[test]
+    fn failed_spill_leaves_history_unchanged() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 5);
+        pl.break_table_for_tests("content_fingerprint");
+
+        record_groups(&mut mgr, "h", 1);
+
+        assert_eq!(
+            (
+                mgr.hot_undo.len(),
+                mgr.cold_count,
+                pl.count_groups("test-doc").expect("count")
+            ),
+            (6, 0, 0)
+        );
+    }
+
+    #[test]
+    fn reset_forgets_memory_but_keeps_stored_groups() {
+        let dir = TempDir::new().expect("create temp dir");
+        let (mut mgr, pl) = persistent_manager(dir.path());
+        record_groups(&mut mgr, "g", 2);
+        mgr.flush(|| 0).expect("flush");
+
+        mgr.reset();
+
+        assert_eq!(
+            (mgr.can_undo(), pl.count_groups("test-doc").expect("count")),
+            (false, 2)
+        );
     }
 }

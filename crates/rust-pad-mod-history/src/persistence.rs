@@ -1,10 +1,12 @@
 /// Disk persistence layer backed by redb.
 ///
-/// Uses a single redb database file with two tables:
+/// Uses a single redb database file with three tables:
 /// - `history`: stores serialized `EditGroup` entries keyed by `"{doc_id}#{seq:020}"`
 /// - `meta`: stores per-document metadata keyed by `doc_id`
+/// - `content_fingerprint`: stores `(next_seq, fingerprint)` of the last flush, keyed by `doc_id`
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 use bincode::Options;
@@ -26,6 +28,12 @@ const HISTORY_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("histor
 /// Metadata table: doc_id → bincode-serialized DocumentMeta.
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
+/// Content fingerprint table: doc_id → `(next_seq, fingerprint)` written by
+/// the last flush. A row is only meaningful while its `next_seq` equals the
+/// document's meta record.
+const FINGERPRINT_TABLE: TableDefinition<&str, (u64, u64)> =
+    TableDefinition::new("content_fingerprint");
+
 /// Per-document metadata persisted alongside history.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct DocumentMeta {
@@ -44,7 +52,10 @@ fn history_key(doc_id: &str, seq: u64) -> String {
 ///
 /// Uses `#` as separator and `$` (one ASCII codepoint above `#`) as the
 /// exclusive upper bound, so the range captures exactly the entries
-/// for the given doc_id.
+/// for the given doc_id. Keys compare by bytes, so a doc_id that extends
+/// another (`unsaved-10` after `unsaved-1`) continues with a digit, which
+/// sorts above `$` and stays outside the shorter id's range. A doc_id must
+/// not contain `#`.
 fn doc_range(doc_id: &str) -> (String, String) {
     let start = format!("{doc_id}#");
     let end = format!("{doc_id}$");
@@ -57,6 +68,30 @@ fn doc_range(doc_id: &str) -> (String, String) {
 /// Shared across documents via `Arc<PersistenceLayer>`.
 pub struct PersistenceLayer {
     db: Database,
+    /// Document ids currently held by a [`Lease`].
+    leases: Mutex<HashSet<String>>,
+}
+
+/// Exclusive claim on one document id's stored history within a
+/// [`PersistenceLayer`].
+///
+/// At most one lease per id exists at a time; dropping it frees the id.
+pub(crate) struct Lease {
+    layer: Arc<PersistenceLayer>,
+    doc_id: String,
+}
+
+impl Lease {
+    /// The layer whose stored history this lease covers.
+    pub(crate) fn layer(&self) -> &PersistenceLayer {
+        &self.layer
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.layer.leases().remove(&self.doc_id);
+    }
 }
 
 impl std::fmt::Debug for PersistenceLayer {
@@ -96,21 +131,48 @@ impl PersistenceLayer {
             let _ = write_txn
                 .open_table(META_TABLE)
                 .context("Failed to create meta table")?;
+            let _ = write_txn
+                .open_table(FINGERPRINT_TABLE)
+                .context("Failed to create content fingerprint table")?;
         }
         write_txn
             .commit()
             .context("Failed to commit initial transaction")?;
 
-        Ok(Arc::new(Self { db }))
+        Ok(Arc::new(Self {
+            db,
+            leases: Mutex::new(HashSet::new()),
+        }))
+    }
+
+    /// Claims `doc_id` for the caller, or returns `None` when a live lease
+    /// already holds it.
+    pub(crate) fn try_lease(self: &Arc<Self>, doc_id: &str) -> Option<Lease> {
+        if !self.leases().insert(doc_id.to_string()) {
+            return None;
+        }
+        Some(Lease {
+            layer: Arc::clone(self),
+            doc_id: doc_id.to_string(),
+        })
+    }
+
+    /// Locks the lease set. A poisoned lock is recovered: every operation
+    /// under the lock is a single insert or remove, so a panic elsewhere
+    /// while it was held cannot leave the set half-updated.
+    fn leases(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.leases.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Writes edit groups to disk for a document.
     ///
     /// Uses upsert semantics: existing entries with the same key are overwritten.
+    /// Leaves the content fingerprint untouched.
     ///
     /// # Errors
     ///
     /// Returns an error if the write transaction fails.
+    #[cfg(test)]
     pub fn write_groups(&self, doc_id: &str, groups: &[EditGroup]) -> Result<()> {
         if groups.is_empty() {
             return Ok(());
@@ -138,12 +200,120 @@ impl PersistenceLayer {
         Ok(())
     }
 
-    /// Reads all edit groups for a document, ordered by sequence number.
+    /// Replaces a document's stored groups from `from_seq` upward with
+    /// `groups`, and records `next_seq`, in one transaction.
+    ///
+    /// Stored groups below `from_seq` are kept; every stored group at or
+    /// above it is removed before `groups` are inserted. `fingerprint` is
+    /// stored as `(next_seq, fingerprint)` when `Some` and removed when `None`.
+    /// Every group in `groups` must have a seq at or above `from_seq`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the read transaction or deserialization fails.
+    /// Returns an error if the transaction fails; nothing is changed then.
+    pub fn replace_groups_from(
+        &self,
+        doc_id: &str,
+        from_seq: u64,
+        groups: &[EditGroup],
+        next_seq: u64,
+        fingerprint: Option<u64>,
+    ) -> Result<()> {
+        debug_assert!(
+            groups.iter().all(|g| g.seq >= from_seq),
+            "replacement groups must not reach below from_seq"
+        );
+        let meta_bytes = bincode::serialize(&DocumentMeta { next_seq })
+            .context("Failed to serialize document metadata")?;
+
+        let write_txn = self
+            .db
+            .begin_write()
+            .context("Failed to begin write transaction")?;
+        {
+            let mut history = write_txn
+                .open_table(HISTORY_TABLE)
+                .context("Failed to open history table")?;
+            let mut meta = write_txn
+                .open_table(META_TABLE)
+                .context("Failed to open meta table")?;
+            let mut fingerprints = write_txn
+                .open_table(FINGERPRINT_TABLE)
+                .context("Failed to open content fingerprint table")?;
+
+            let start = history_key(doc_id, from_seq);
+            let (_, end) = doc_range(doc_id);
+            let replaced: Vec<String> = history
+                .range::<&str>(start.as_str()..end.as_str())
+                .context("Failed to range query history table")?
+                .map(|entry| entry.map(|(key, _)| key.value().to_string()))
+                .collect::<std::result::Result<_, _>>()
+                .context("Failed to read history entry")?;
+            for key in &replaced {
+                history
+                    .remove(key.as_str())
+                    .context("Failed to remove replaced edit group")?;
+            }
+            for group in groups {
+                let key = history_key(doc_id, group.seq);
+                let bytes = bincode::serialize(group).context("Failed to serialize edit group")?;
+                history
+                    .insert(key.as_str(), bytes.as_slice())
+                    .context("Failed to insert edit group")?;
+            }
+            meta.insert(doc_id, meta_bytes.as_slice())
+                .context("Failed to insert metadata")?;
+            match fingerprint {
+                Some(fp) => {
+                    fingerprints
+                        .insert(doc_id, (next_seq, fp))
+                        .context("Failed to insert content fingerprint")?;
+                }
+                None => {
+                    fingerprints
+                        .remove(doc_id)
+                        .context("Failed to remove content fingerprint")?;
+                }
+            }
+        }
+        write_txn
+            .commit()
+            .context("Failed to commit history replacement")?;
+        Ok(())
+    }
+
+    /// Reads a document's stored edit groups, ordered by sequence number.
+    ///
+    /// Stops at the newest undecodable entry: see [`Self::read_cold_groups`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read transaction fails.
     pub fn read_groups(&self, doc_id: &str) -> Result<Vec<EditGroup>> {
+        let (start, end) = doc_range(doc_id);
+        self.read_groups_in(&start, &end)
+    }
+
+    /// Reads a document's stored edit groups with seq below `end_seq`,
+    /// ordered by sequence number.
+    ///
+    /// An entry that fails to decode cuts the run: only groups newer than
+    /// the newest undecodable entry are returned, so undo stops at the hole
+    /// instead of applying older groups to text that still holds the
+    /// missing edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read transaction fails.
+    pub fn read_cold_groups(&self, doc_id: &str, end_seq: u64) -> Result<Vec<EditGroup>> {
+        let (start, _) = doc_range(doc_id);
+        let end = history_key(doc_id, end_seq);
+        self.read_groups_in(&start, &end)
+    }
+
+    /// Reads the edit groups whose keys fall in `start..end`, ascending,
+    /// keeping only the unbroken run above the newest undecodable entry.
+    fn read_groups_in(&self, start: &str, end: &str) -> Result<Vec<EditGroup>> {
         let read_txn = self
             .db
             .begin_read()
@@ -152,7 +322,6 @@ impl PersistenceLayer {
             .open_table(HISTORY_TABLE)
             .context("Failed to open history table")?;
 
-        let (start, end) = doc_range(doc_id);
         let mut groups = Vec::new();
         let deserializer = bincode::DefaultOptions::new()
             .with_fixint_encoding()
@@ -160,7 +329,7 @@ impl PersistenceLayer {
             .with_limit(MAX_EDIT_GROUP_BYTES);
 
         for entry in table
-            .range::<&str>(start.as_str()..end.as_str())
+            .range::<&str>(start..end)
             .context("Failed to range query history table")?
         {
             let (key_guard, value_guard) = entry.context("Failed to read history entry")?;
@@ -168,9 +337,11 @@ impl PersistenceLayer {
                 Ok(group) => groups.push(group),
                 Err(e) => {
                     tracing::warn!(
-                        "Skipping corrupted history entry '{}': {e}",
-                        key_guard.value()
+                        key = key_guard.value(),
+                        error = %e,
+                        "Undecodable history entry; older groups are not loaded",
                     );
+                    groups.clear();
                 }
             }
         }
@@ -274,15 +445,26 @@ impl PersistenceLayer {
                 .context("Failed to open meta table")?;
             let _ = meta_table.remove(doc_id);
         }
+        {
+            let mut fingerprints = write_txn
+                .open_table(FINGERPRINT_TABLE)
+                .context("Failed to open content fingerprint table")?;
+            fingerprints
+                .remove(doc_id)
+                .context("Failed to remove content fingerprint")?;
+        }
         write_txn.commit().context("Failed to commit deletion")?;
         Ok(())
     }
 
     /// Saves the next sequence number for a document.
     ///
+    /// Leaves the content fingerprint untouched.
+    ///
     /// # Errors
     ///
     /// Returns an error if the write transaction fails.
+    #[cfg(test)]
     pub fn save_meta(&self, doc_id: &str, next_seq: u64) -> Result<()> {
         let meta = DocumentMeta { next_seq };
         let bytes = bincode::serialize(&meta).context("Failed to serialize document metadata")?;
@@ -338,6 +520,40 @@ impl PersistenceLayer {
             }
             None => Ok(None),
         }
+    }
+
+    /// Loads the `(next_seq, fingerprint)` record written by a document's
+    /// last flush, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read transaction fails.
+    pub fn load_fingerprint(&self, doc_id: &str) -> Result<Option<(u64, u64)>> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .context("Failed to begin read transaction")?;
+        let table = read_txn
+            .open_table(FINGERPRINT_TABLE)
+            .context("Failed to open content fingerprint table")?;
+        let record = table
+            .get(doc_id)
+            .context("Failed to read content fingerprint")?;
+        Ok(record.map(|guard| guard.value()))
+    }
+
+    /// Re-creates `table` with a value type no reader expects, so the next
+    /// open of it fails with `TableTypeMismatch`.
+    #[cfg(test)]
+    pub(crate) fn break_table_for_tests(&self, table: &str) {
+        let write_txn = self.db.begin_write().expect("begin write");
+        write_txn
+            .delete_table(TableDefinition::<&str, u8>::new(table))
+            .expect("delete table");
+        write_txn
+            .open_table(TableDefinition::<&str, u8>::new(table))
+            .expect("re-create table");
+        write_txn.commit().expect("commit");
     }
 
     /// Lists all document IDs that have stored metadata.
@@ -638,5 +854,194 @@ mod tests {
             result.is_none(),
             "Should return None for corrupted metadata"
         );
+    }
+
+    // ── Fingerprints, range replacement, cut-point reads, leases ─────
+
+    fn stored_seqs(pl: &PersistenceLayer, doc_id: &str) -> Vec<u64> {
+        pl.read_groups(doc_id)
+            .expect("read")
+            .iter()
+            .map(|g| g.seq)
+            .collect()
+    }
+
+    fn corrupt_entry(pl: &PersistenceLayer, doc_id: &str, seq: u64) {
+        let write_txn = pl.db.begin_write().expect("txn");
+        {
+            let mut table = write_txn.open_table(HISTORY_TABLE).expect("table");
+            table
+                .insert(history_key(doc_id, seq).as_str(), &[0xFF, 0xFF, 0xFF][..])
+                .expect("insert");
+        }
+        write_txn.commit().expect("commit");
+    }
+
+    #[test]
+    fn replace_groups_from_keeps_groups_below_from_seq() {
+        let (pl, _dir) = open_test_db();
+        pl.write_groups(
+            "doc",
+            &[make_group(0, "a"), make_group(1, "b"), make_group(2, "c")],
+        )
+        .expect("write");
+
+        pl.replace_groups_from("doc", 2, &[make_group(2, "z")], 3, Some(7))
+            .expect("replace");
+
+        assert_eq!(
+            pl.read_groups("doc").expect("read")[1].operations[0].inserted,
+            "b"
+        );
+    }
+
+    #[test]
+    fn replace_groups_from_replaces_groups_at_or_above_from_seq() {
+        let (pl, _dir) = open_test_db();
+        pl.write_groups(
+            "doc",
+            &[make_group(0, "a"), make_group(1, "b"), make_group(2, "c")],
+        )
+        .expect("write");
+
+        pl.replace_groups_from("doc", 1, &[make_group(1, "z")], 2, Some(7))
+            .expect("replace");
+
+        assert_eq!(stored_seqs(&pl, "doc"), [0, 1]);
+    }
+
+    #[test]
+    fn replace_groups_from_with_no_groups_still_removes_and_records() {
+        let (pl, _dir) = open_test_db();
+        pl.write_groups("doc", &[make_group(0, "a"), make_group(1, "b")])
+            .expect("write");
+
+        pl.replace_groups_from("doc", 0, &[], 2, Some(7))
+            .expect("replace");
+
+        assert_eq!(
+            (
+                pl.count_groups("doc").expect("count"),
+                pl.load_fingerprint("doc").expect("fp")
+            ),
+            (0, Some((2, 7)))
+        );
+    }
+
+    #[test]
+    fn replacing_a_doc_id_leaves_ids_it_prefixes_untouched() {
+        let (pl, _dir) = open_test_db();
+        pl.write_groups("unsaved-10", &[make_group(0, "other")])
+            .expect("write");
+
+        pl.replace_groups_from("unsaved-1", 0, &[make_group(0, "mine")], 1, None)
+            .expect("replace");
+
+        assert_eq!(pl.count_groups("unsaved-10").expect("count"), 1);
+    }
+
+    #[test]
+    fn delete_document_removes_the_fingerprint_row() {
+        let (pl, _dir) = open_test_db();
+        pl.replace_groups_from("doc", 0, &[make_group(0, "a")], 1, Some(7))
+            .expect("replace");
+
+        pl.delete_document("doc").expect("delete");
+
+        assert_eq!(pl.load_fingerprint("doc").expect("fp"), None);
+    }
+
+    #[test]
+    fn read_returns_only_groups_above_an_undecodable_entry() {
+        let (pl, _dir) = open_test_db();
+        pl.write_groups(
+            "doc",
+            &[make_group(0, "a"), make_group(1, "b"), make_group(2, "c")],
+        )
+        .expect("write");
+        corrupt_entry(&pl, "doc", 1);
+
+        let seqs = stored_seqs(&pl, "doc");
+
+        assert_eq!(seqs, [2]);
+    }
+
+    #[test]
+    fn loaded_manager_stops_undo_at_an_undecodable_entry() {
+        use crate::config::HistoryConfig;
+        use crate::manager::UndoManager;
+
+        let (pl, dir) = open_test_db();
+        let groups = [make_group(0, "a"), make_group(1, "b"), make_group(2, "c")];
+        pl.replace_groups_from("doc", 0, &groups, 3, Some(7))
+            .expect("replace");
+        corrupt_entry(&pl, "doc", 1);
+        let config = HistoryConfig {
+            hot_capacity: 10,
+            max_history_depth: 100,
+            group_timeout_ms: 0,
+            data_dir: dir.path().to_path_buf(),
+        };
+        let mut mgr = UndoManager::load_or_new("doc".to_string(), config, Some(Arc::clone(&pl)), 7)
+            .expect("load");
+
+        let undone: Vec<String> = std::iter::from_fn(|| mgr.undo())
+            .map(|ops| ops[0].inserted.clone())
+            .collect();
+
+        assert_eq!(undone, ["c"]);
+    }
+
+    #[test]
+    fn pre_fingerprint_database_loads_history_fresh() {
+        use crate::config::HistoryConfig;
+        use crate::manager::UndoManager;
+
+        let dir = TempDir::new().expect("create temp dir");
+        {
+            let db = Database::create(dir.path().join("history.redb")).expect("create db");
+            let write_txn = db.begin_write().expect("txn");
+            {
+                let mut history = write_txn.open_table(HISTORY_TABLE).expect("history");
+                let bytes = bincode::serialize(&make_group(0, "legacy")).expect("serialize");
+                history
+                    .insert(history_key("doc", 0).as_str(), bytes.as_slice())
+                    .expect("insert group");
+                let mut meta = write_txn.open_table(META_TABLE).expect("meta");
+                let meta_bytes =
+                    bincode::serialize(&DocumentMeta { next_seq: 1 }).expect("serialize");
+                meta.insert("doc", meta_bytes.as_slice())
+                    .expect("insert meta");
+            }
+            write_txn.commit().expect("commit");
+        }
+        let pl = PersistenceLayer::open(dir.path()).expect("open db");
+        let config = HistoryConfig {
+            hot_capacity: 10,
+            max_history_depth: 100,
+            group_timeout_ms: 0,
+            data_dir: dir.path().to_path_buf(),
+        };
+
+        let mgr = UndoManager::load_or_new("doc".to_string(), config, Some(pl), 7).expect("load");
+
+        assert!(!mgr.can_undo());
+    }
+
+    #[test]
+    fn poisoned_lease_lock_still_leases_and_releases() {
+        let (pl, _dir) = open_test_db();
+        let poisoner = Arc::clone(&pl);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.leases.lock().expect("lock");
+            panic!("poison the lease lock");
+        })
+        .join();
+        assert!(pl.leases.is_poisoned());
+        drop(pl.try_lease("doc"));
+
+        let lease = pl.try_lease("doc");
+
+        assert!(lease.is_some());
     }
 }

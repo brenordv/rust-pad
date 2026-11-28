@@ -3158,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "rust-pad"
-version = "3.2.3"
+version = "3.2.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -3174,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "rust-pad-config"
-version = "3.2.3"
+version = "3.2.4"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3189,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "rust-pad-core"
-version = "3.2.3"
+version = "3.2.4"
 dependencies = [
  "anyhow",
  "chardetng",
@@ -3200,11 +3200,12 @@ dependencies = [
  "rust-pad-mod-history",
  "serde",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
 name = "rust-pad-mod-history"
-version = "3.2.3"
+version = "3.2.4"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3217,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "rust-pad-ui"
-version = "3.2.3"
+version = "3.2.4"
 dependencies = [
  "anyhow",
  "arboard",

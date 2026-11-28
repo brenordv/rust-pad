@@ -1,5 +1,21 @@
 # Changelog
 
+## [3.2.4]
+
+### Fixed
+- **Renaming a file in the workspace sidebar no longer leaves a copy under the old name.** If the file was open
+  in a tab, the tab kept pointing at the old name, so the next save (or auto-save) wrote the old file back next
+  to the renamed one. Open tabs now follow a sidebar rename, including files inside a renamed folder, and the tab
+  title shows the new name. Renaming onto the name of a tab whose file was deleted from disk is refused until
+  that tab is closed, so two tabs can't end up saving to the same file.
+- **Undo no longer applies edits that belong to a different version of a file.** The undo history rust-pad keeps
+  between sessions was matched to files by path alone, so `Ctrl+Z` could insert or delete text that was never in
+  the file on screen. That happened after renaming a file (or using Save As) and then creating a new file under the
+  old name, after a file changed outside rust-pad between sessions, after undoing an edit and restarting, and after
+  Reload from Disk. Saved undo history now loads only for the exact text it was recorded against, and Reload from
+  Disk clears undo and redo. Undo history saved by earlier versions can't be checked, so it is discarded the first
+  time each file is opened.
+
 ## [3.2.3]
 
 ### Fixed

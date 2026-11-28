@@ -3,6 +3,7 @@
 /// Handles creating, opening, closing, switching workspaces, and
 /// adding/removing folders. Bridges the sidebar UI actions with the
 /// persistence layer and filesystem watcher.
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use rust_pad_config::{WorkspaceEntry, WorkspaceStore};
@@ -129,6 +130,49 @@ pub(crate) fn rewrite_folder_strings(folders: &mut [String], old: &Path, new: &P
             *folder = new.join(rest).to_string_lossy().into_owned();
         }
     }
+}
+
+/// Returns `path` re-based from `old` onto `new` when `path` is `old` itself
+/// or lies under it, and `None` when renaming `old` does not affect `path`.
+///
+/// Matching is component-wise, so `.../notes.md.bak` is not under
+/// `.../notes.md`. Equality is its own branch because joining an empty
+/// remainder would leave a trailing separator on `new`.
+fn rebased_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    if path == old {
+        return Some(new.to_path_buf());
+    }
+    path.strip_prefix(old).ok().map(|rest| new.join(rest))
+}
+
+/// Spells a rename's `(old, new)` pair through the canonical form of their
+/// shared `parent`.
+///
+/// The entry names are joined onto the canonical parent instead of
+/// canonicalizing the entry itself, so a renamed symlink pairs with its own
+/// location rather than its target's. `canonical_parent` is the outcome of
+/// canonicalizing `parent`; on error the names are joined onto `parent` as
+/// given, which is the raw pair.
+fn canonical_rename_pair(
+    parent: &Path,
+    canonical_parent: std::io::Result<PathBuf>,
+    old_name: &OsStr,
+    new_name: &str,
+) -> (PathBuf, PathBuf) {
+    let base = match canonical_parent {
+        Ok(canonical) => canonical,
+        Err(e) => {
+            // Best-effort: without the canonical parent, only tabs holding the
+            // raw spelling are retargeted or guarded.
+            tracing::warn!(
+                error = %e,
+                parent = %parent.display(),
+                "Rename: canonical parent unavailable, matching raw tab paths only",
+            );
+            parent.to_path_buf()
+        }
+    };
+    (base.join(old_name), base.join(new_name))
 }
 
 /// Scans a directory if it exists, returning an empty list on failure or non-directory paths.
@@ -627,6 +671,10 @@ impl App {
     }
 
     /// Renames a file or folder in the workspace.
+    ///
+    /// Open tabs on the entry, or on files under a renamed folder, follow it
+    /// to the new location. The rename is refused when an open tab already
+    /// sits on the target path, since both tabs would then save to one file.
     pub(crate) fn rename_entry_in_workspace(&mut self, old_path: &Path, new_name: &str) {
         // TODO(security): reject Windows reserved names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
         // TODO(security): handle Windows trailing dots/spaces stripped silently by NTFS.
@@ -637,13 +685,26 @@ impl App {
             ));
             return;
         }
-        let Some(parent) = old_path.parent() else {
+        let (Some(parent), Some(old_name)) = (old_path.parent(), old_path.file_name()) else {
             return;
         };
         let new_path = parent.join(new_name);
 
         if new_path.exists() {
             crate::problem_log::warn_problem(&format!("'{}' already exists", new_path.display()));
+            return;
+        }
+
+        // A tab holds whichever spelling opened it: tree rows give the raw
+        // path, while Recent Files and Find in Folder give the canonical one.
+        let (canonical_old, canonical_new) =
+            canonical_rename_pair(parent, std::fs::canonicalize(parent), old_name, new_name);
+
+        if self.open_tab_at_or_under(&new_path) || self.open_tab_at_or_under(&canonical_new) {
+            crate::problem_log::warn_problem(&format!(
+                "'{}' is open in a tab; close it before renaming onto that name",
+                new_path.display()
+            ));
             return;
         }
 
@@ -656,6 +717,15 @@ impl App {
             return;
         }
 
+        let tabs_retargeted =
+            self.retarget_open_documents((old_path, &new_path), (&canonical_old, &canonical_new));
+        tracing::info!(
+            tabs_retargeted,
+            old = %old_path.display(),
+            new = %new_path.display(),
+            "Workspace entry renamed",
+        );
+
         self.notify_tree(&FsEvent::Removed(old_path.to_path_buf()));
         self.notify_tree(&FsEvent::Created(new_path.clone()));
 
@@ -666,12 +736,42 @@ impl App {
 
         // Keep the highlight on the renamed row (root_index is unchanged).
         if let Some(sel) = self.workspace_sidebar.selected.as_mut() {
-            if sel.path.as_path() == old_path {
-                sel.path = new_path.clone();
-            } else if let Ok(rest) = sel.path.strip_prefix(old_path) {
-                sel.path = new_path.join(rest);
+            if let Some(rebased) = rebased_path(&sel.path, old_path, &new_path) {
+                sel.path = rebased;
             }
         }
+    }
+
+    /// Returns true when an open tab's file is `path` or lies under it.
+    fn open_tab_at_or_under(&self, path: &Path) -> bool {
+        self.tabs.documents.iter().any(|doc| {
+            doc.file_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with(path))
+        })
+    }
+
+    /// Re-points every open tab whose file is, or lies under, a renamed entry
+    /// at the entry's new location. A tab matches when its path rebases under
+    /// either the `raw` or the `canonical` spelling of the `(old, new)` pair.
+    /// Only each tab's path and title change; buffer, modified state, and
+    /// history stay as they are. Returns the number of tabs re-pointed.
+    fn retarget_open_documents(&mut self, raw: (&Path, &Path), canonical: (&Path, &Path)) -> usize {
+        let mut retargeted = 0;
+        for doc in &mut self.tabs.documents {
+            let Some(new_path) = doc.file_path.as_deref().and_then(|p| {
+                rebased_path(p, raw.0, raw.1).or_else(|| rebased_path(p, canonical.0, canonical.1))
+            }) else {
+                continue;
+            };
+            doc.title = new_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".to_string());
+            doc.file_path = Some(new_path);
+            retargeted += 1;
+        }
+        retargeted
     }
 
     /// Reconciles workspace-root paths after `old_path` was renamed to
@@ -2827,6 +2927,218 @@ mod tests {
             app.workspace_sidebar.selected.as_ref().unwrap().path,
             new.join("a.txt"),
             "a child of the renamed root is re-based under the new path",
+        );
+    }
+
+    // ── open tabs follow a sidebar rename ─────────────────────────────
+
+    /// Builds an app whose active workspace holds a fresh folder containing
+    /// the file `name`. Returns the app, its store dir, the folder, and the
+    /// file path; both temp dirs must outlive the test.
+    fn app_with_workspace_file(name: &str) -> (App, tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let (mut app, store_dir) = app_with_workspace();
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join(name);
+        std::fs::write(&file, "original").unwrap();
+        app.create_workspace("Open Tab Rename");
+        app.add_folder_path_to_workspace(folder.path());
+        (app, store_dir, folder, file)
+    }
+
+    /// File paths of every open tab, in tab order (untitled tabs skipped).
+    fn open_tab_paths(app: &App) -> Vec<PathBuf> {
+        app.tabs
+            .documents
+            .iter()
+            .filter_map(|d| d.file_path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn rename_entry_retargets_open_tab_so_save_writes_new_file() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        app.tabs.open_file(&old).unwrap();
+        app.tabs.active_doc_mut().insert_text("edited ");
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+        app.tabs.active_doc_mut().save().unwrap();
+
+        assert!(!old.exists(), "saving must not recreate the old file");
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join("ideas.md")).unwrap(),
+            "edited original",
+        );
+    }
+
+    #[test]
+    fn rename_entry_updates_open_tab_title() {
+        let (mut app, _store, _folder, old) = app_with_workspace_file("notes.md");
+        app.tabs.open_file(&old).unwrap();
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+
+        assert_eq!(app.tabs.active_doc().title, "ideas.md");
+    }
+
+    #[test]
+    fn rename_folder_retargets_open_tab_under_it() {
+        let (mut app, _store) = app_with_workspace();
+        let folder = tempfile::tempdir().unwrap();
+        let docs = folder.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("a.md"), "a").unwrap();
+        app.create_workspace("Folder Rename");
+        app.add_folder_path_to_workspace(folder.path());
+        app.tabs.open_file(&docs.join("a.md")).unwrap();
+
+        app.rename_entry_in_workspace(&docs, "renamed");
+
+        assert_eq!(
+            open_tab_paths(&app),
+            vec![folder.path().join("renamed").join("a.md")],
+        );
+    }
+
+    #[test]
+    fn rename_entry_retargets_tab_opened_by_canonical_path() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        app.tabs
+            .open_file(&std::fs::canonicalize(&old).unwrap())
+            .unwrap();
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+
+        assert_eq!(
+            open_tab_paths(&app),
+            vec![std::fs::canonicalize(folder.path())
+                .unwrap()
+                .join("ideas.md")],
+        );
+    }
+
+    #[test]
+    fn rename_entry_refused_when_target_open_in_tab() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        let target = folder.path().join("ideas.md");
+        std::fs::write(&target, "other").unwrap();
+        app.tabs.open_file(&target).unwrap();
+        app.tabs.open_file(&old).unwrap();
+        std::fs::remove_file(&target).unwrap();
+
+        assert_emits_problem_code("is open in a tab", || {
+            app.rename_entry_in_workspace(&old, "ideas.md");
+        });
+
+        assert!(old.exists(), "a refused rename leaves the file in place");
+        assert_eq!(open_tab_paths(&app), vec![target, old]);
+    }
+
+    #[test]
+    fn rename_entry_refused_when_target_open_in_tab_by_canonical_path() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        let target = folder.path().join("ideas.md");
+        std::fs::write(&target, "other").unwrap();
+        let canonical_target = std::fs::canonicalize(&target).unwrap();
+        app.tabs.open_file(&canonical_target).unwrap();
+        app.tabs.open_file(&old).unwrap();
+        std::fs::remove_file(&target).unwrap();
+
+        assert_emits_problem_code("is open in a tab", || {
+            app.rename_entry_in_workspace(&old, "ideas.md");
+        });
+
+        assert!(old.exists(), "a refused rename leaves the file in place");
+        assert_eq!(open_tab_paths(&app), vec![canonical_target, old]);
+    }
+
+    #[test]
+    fn rename_entry_failure_leaves_open_tab_on_old_path() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        std::fs::write(folder.path().join("ideas.md"), "taken").unwrap();
+        app.tabs.open_file(&old).unwrap();
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+
+        assert_eq!(open_tab_paths(&app), vec![old]);
+    }
+
+    #[test]
+    fn rebased_path_equal_path_returns_new_without_trailing_separator() {
+        let rebased = rebased_path(
+            Path::new("/ws/notes.md"),
+            Path::new("/ws/notes.md"),
+            Path::new("/ws/ideas.md"),
+        );
+
+        assert_eq!(rebased.unwrap().as_os_str(), OsStr::new("/ws/ideas.md"));
+    }
+
+    #[test]
+    fn rebased_path_child_is_rejoined_under_new() {
+        let rebased = rebased_path(
+            Path::new("/ws/docs/a.md"),
+            Path::new("/ws/docs"),
+            Path::new("/ws/renamed"),
+        );
+
+        assert_eq!(rebased, Some(Path::new("/ws/renamed").join("a.md")));
+    }
+
+    #[test]
+    fn rebased_path_sibling_sharing_a_name_prefix_is_unaffected() {
+        let rebased = rebased_path(
+            Path::new("/ws/notes.md.bak"),
+            Path::new("/ws/notes.md"),
+            Path::new("/ws/ideas.md"),
+        );
+
+        assert_eq!(rebased, None);
+    }
+
+    #[test]
+    fn rebased_path_unrelated_path_is_unaffected() {
+        let rebased = rebased_path(
+            Path::new("/other/a.md"),
+            Path::new("/ws/notes.md"),
+            Path::new("/ws/ideas.md"),
+        );
+
+        assert_eq!(rebased, None);
+    }
+
+    #[test]
+    fn canonical_rename_pair_joins_names_onto_canonical_parent() {
+        let pair = canonical_rename_pair(
+            Path::new("/raw"),
+            Ok(PathBuf::from("/canon")),
+            OsStr::new("notes.md"),
+            "ideas.md",
+        );
+
+        assert_eq!(
+            pair,
+            (
+                Path::new("/canon").join("notes.md"),
+                Path::new("/canon").join("ideas.md"),
+            ),
+        );
+    }
+
+    #[test]
+    fn canonical_rename_pair_falls_back_to_raw_parent_on_error() {
+        let pair = canonical_rename_pair(
+            Path::new("/raw"),
+            Err(std::io::Error::other("canonicalize failed")),
+            OsStr::new("notes.md"),
+            "ideas.md",
+        );
+
+        assert_eq!(
+            pair,
+            (
+                Path::new("/raw").join("notes.md"),
+                Path::new("/raw").join("ideas.md"),
+            ),
         );
     }
 

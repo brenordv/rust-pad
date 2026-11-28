@@ -60,6 +60,30 @@ pub fn doc_id_for_path(path: &Path) -> String {
     format!("file-{:016x}", hasher.finish())
 }
 
+/// 64-bit FNV-1a offset basis.
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// 64-bit FNV-1a prime.
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Fingerprints document text, for checking that stored undo history
+/// describes the text it is loaded for.
+///
+/// 64-bit FNV-1a over the UTF-8 bytes of `chunks` in order, so the same text
+/// split into different chunks gives the same value. The value is persisted:
+/// changing the algorithm would make every stored history read as
+/// mismatched.
+pub fn content_fingerprint<'a>(chunks: impl IntoIterator<Item = &'a str>) -> u64 {
+    let mut hash = FNV1A_64_OFFSET_BASIS;
+    for chunk in chunks {
+        for &byte in chunk.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV1A_64_PRIME);
+        }
+    }
+    hash
+}
+
 /// Counter for generating unique unsaved document IDs within a session.
 static UNSAVED_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -104,6 +128,27 @@ mod tests {
         let id1 = doc_id_for_path(Path::new("file_a.txt"));
         let id2 = doc_id_for_path(Path::new("file_b.txt"));
         assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn content_fingerprint_matches_published_fnv1a_64_vectors() {
+        let answers = [
+            content_fingerprint([""]),
+            content_fingerprint(["a"]),
+            content_fingerprint(["foobar"]),
+        ];
+
+        assert_eq!(
+            answers,
+            [0xcbf29ce484222325, 0xaf63dc4c8601ec8c, 0x85944171f73967e8]
+        );
+    }
+
+    #[test]
+    fn content_fingerprint_ignores_chunk_boundaries() {
+        let chunked = content_fingerprint(["fo", "", "ob", "ar"]);
+
+        assert_eq!(chunked, content_fingerprint(["foobar"]));
     }
 
     #[test]
