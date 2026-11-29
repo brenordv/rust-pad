@@ -142,6 +142,28 @@ mod tests {
         assert!(same_entry(&dir.path().join("a.md"), &dir.path().join("gone.md")).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_keeps_a_symlink_apart_from_its_target() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.md");
+        let link = dir.path().join("link.md");
+        std::fs::write(&notes, b"").unwrap();
+        symlink("notes.md", &link).unwrap();
+        let followed = std::fs::metadata(&link).unwrap();
+        let target = std::fs::metadata(&notes).unwrap();
+        assert_eq!(
+            (followed.dev(), followed.ino()),
+            (target.dev(), target.ino())
+        );
+
+        let same = same_entry(&link, &notes).unwrap();
+
+        assert!(!same);
+    }
+
     #[cfg(windows)]
     #[test]
     fn names_same_entry_keeps_a_kelvin_sign_apart_from_a_latin_k() {

@@ -245,6 +245,11 @@ fn scan_dir_safe(folder_path: &Path, show_hidden: bool) -> Vec<TreeEntry> {
     }
 }
 
+/// The rule [`is_valid_simple_name`] enforces, in plain words.
+pub(crate) const INVALID_NAME_RULE: &str =
+    "a name can't be empty, '.' or '..', contain '/', '\\', ':' or a character below U+0020, \
+     or end with '.' or a space";
+
 /// Returns true if `name` is a simple, single-segment file or folder name
 /// safe to pass to `parent.join(name)` without enabling path traversal.
 ///
@@ -252,13 +257,15 @@ fn scan_dir_safe(folder_path: &Path, show_hidden: bool) -> Vec<TreeEntry> {
 /// (`/` and `\`), embedded NUL, absolute Unix paths, and `:` anywhere, on
 /// every platform: Windows reserves `:` (a drive prefix, and `a:b` names the
 /// stream `b` of file `a`), so a shared workspace never carries a name
-/// Windows can't hold. Control characters (< 0x20) are also rejected to keep
-/// workspace tree labels well-formed.
+/// Windows can't hold. A last character of `.` or a space is rejected on
+/// every platform too: Windows drops it, so `notes.md.` would name `notes.md`.
+/// Control characters (< 0x20) are also rejected to keep workspace tree
+/// labels well-formed.
 pub(crate) fn is_valid_simple_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false;
     }
-    if name.starts_with('/') {
+    if name.starts_with('/') || name.ends_with(['.', ' ']) {
         return false;
     }
     for c in name.chars() {
@@ -697,8 +704,9 @@ impl App {
     /// Creates a new empty file with the given name in the specified directory.
     pub(crate) fn create_new_file_in_workspace(&mut self, parent: &Path, name: &str) {
         if !is_valid_simple_name(name) {
-            crate::problem_log::warn_problem(&format!(
-                "Name '{name}' rejected: contains invalid characters or path separators"
+            tracing::warn!(action = "new file", name = ?name, "Name rejected");
+            crate::problem_log::log_problem(&format!(
+                "Name '{name}' rejected: {INVALID_NAME_RULE}"
             ));
             return;
         }
@@ -724,8 +732,9 @@ impl App {
     /// Creates a new subdirectory with the given name in the specified directory.
     pub(crate) fn create_new_folder_in_workspace(&mut self, parent: &Path, name: &str) {
         if !is_valid_simple_name(name) {
-            crate::problem_log::warn_problem(&format!(
-                "Name '{name}' rejected: contains invalid characters or path separators"
+            tracing::warn!(action = "new folder", name = ?name, "Name rejected");
+            crate::problem_log::log_problem(&format!(
+                "Name '{name}' rejected: {INVALID_NAME_RULE}"
             ));
             return;
         }
@@ -755,11 +764,11 @@ impl App {
     /// sits on the target path, since both tabs would then save to one file.
     pub(crate) fn rename_entry_in_workspace(&mut self, old_path: &Path, new_name: &str) {
         // TODO(security): reject Windows reserved names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
-        // TODO(security): handle Windows trailing dots/spaces stripped silently by NTFS.
         // TODO(security): canonicalize the post-rename path and re-check workspace containment.
         if !is_valid_simple_name(new_name) {
-            crate::problem_log::warn_problem(&format!(
-                "Name '{new_name}' rejected: contains invalid characters or path separators"
+            tracing::warn!(action = "rename", path = ?old_path, name = ?new_name, "Name rejected");
+            crate::problem_log::log_problem(&format!(
+                "Name '{new_name}' rejected: {INVALID_NAME_RULE}"
             ));
             return;
         }
@@ -2323,6 +2332,19 @@ mod tests {
     }
 
     #[test]
+    fn is_valid_simple_name_rejects_a_trailing_dot_or_space() {
+        assert!(!is_valid_simple_name("Notes.md."));
+        assert!(!is_valid_simple_name("notes."));
+        assert!(!is_valid_simple_name("..."));
+        assert!(!is_valid_simple_name("a "));
+        assert!(!is_valid_simple_name("a. "));
+        assert!(!is_valid_simple_name("a ."));
+        assert!(is_valid_simple_name(".gitignore"));
+        assert!(is_valid_simple_name("a.b"));
+        assert!(is_valid_simple_name(" a"));
+    }
+
+    #[test]
     fn test_is_valid_simple_name_rejects_control_chars() {
         assert!(!is_valid_simple_name("foo\0bar"));
         assert!(!is_valid_simple_name("foo\nbar"));
@@ -3344,6 +3366,19 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "source");
         assert_eq!(std::fs::read_to_string(&holder).unwrap(), "holder");
+    }
+
+    #[test]
+    fn rename_entry_refuses_a_name_ending_in_a_dot() {
+        let (mut app, _store, folder, notes) = app_with_workspace_file("notes.md");
+        app.tabs.open_file(&notes).unwrap();
+
+        assert_emits_problem_code("end with '.' or a space", || {
+            app.rename_entry_in_workspace(&notes, "Notes.md.");
+        });
+
+        assert_eq!(dir_names(folder.path()), vec!["notes.md".to_string()]);
+        assert_eq!(open_tab_paths(&app), vec![notes]);
     }
 
     #[cfg(any(windows, target_os = "macos"))]
