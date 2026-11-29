@@ -19,6 +19,12 @@ const MAX_WORKSPACE_META_BYTES: u64 = 5 * 1024 * 1024;
 /// Keys: "list" → Vec<WorkspaceEntry>, "active" → Option<String>.
 const WORKSPACE_META: TableDefinition<&str, &[u8]> = TableDefinition::new("workspace_meta");
 
+/// Decodes the stored workspace list; an undecodable record reads as empty.
+fn decode_workspace_list(bytes: &[u8]) -> Vec<WorkspaceEntry> {
+    deserialize_record::<Vec<WorkspaceEntry>>(bytes, MAX_WORKSPACE_META_BYTES, "workspace list")
+        .unwrap_or_default()
+}
+
 /// A single workspace definition.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceEntry {
@@ -55,8 +61,16 @@ impl WorkspaceStore {
     /// Creates the parent directory if it does not exist.
     pub fn open(path: &Path) -> Result<Self> {
         let db = open_or_create_db(path, "workspace")?;
+        Self::from_database(db)
+    }
 
-        // Create the table if it doesn't exist yet.
+    /// Wraps an open database as a workspace store, creating the workspace
+    /// table if it doesn't exist yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table cannot be created.
+    pub fn from_database(db: Database) -> Result<Self> {
         let write_txn = db
             .begin_write()
             .context("Failed to begin initial workspace write transaction")?;
@@ -76,12 +90,7 @@ impl WorkspaceStore {
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceEntry>> {
         read_table!(self.db, WORKSPACE_META, |table| {
             let entries = match table.get("list").context("Failed to read workspace list")? {
-                Some(guard) => deserialize_record::<Vec<WorkspaceEntry>>(
-                    guard.value(),
-                    MAX_WORKSPACE_META_BYTES,
-                    "workspace list",
-                )
-                .unwrap_or_default(),
+                Some(guard) => decode_workspace_list(guard.value()),
                 None => Vec::new(),
             };
             Ok(entries)
@@ -102,6 +111,37 @@ impl WorkspaceStore {
         let bytes = bincode::serialize(&entries).context("Failed to serialize workspace list")?;
 
         write_table!(self.db, WORKSPACE_META, |table| {
+            table
+                .insert("list", bytes.as_slice())
+                .context("Failed to insert workspace list")?;
+            Ok(())
+        })
+    }
+
+    /// Applies `edit` to the stored workspace `id` and saves the list, reading
+    /// and writing it in one write transaction. Nothing is saved when this
+    /// returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the workspace list can't be read, no workspace
+    /// has that id, or the save fails.
+    pub fn update_workspace(&self, id: &str, edit: impl FnOnce(&mut WorkspaceEntry)) -> Result<()> {
+        write_table!(self.db, WORKSPACE_META, |table| {
+            let mut entries = match table
+                .get("list")
+                .context("Failed to read the workspace list")?
+            {
+                Some(guard) => decode_workspace_list(guard.value()),
+                None => Vec::new(),
+            };
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .with_context(|| format!("Workspace {id} is not in the workspace list"))?;
+            edit(entry);
+            let bytes =
+                bincode::serialize(&entries).context("Failed to serialize workspace list")?;
             table
                 .insert("list", bytes.as_slice())
                 .context("Failed to insert workspace list")?;
@@ -402,6 +442,59 @@ mod tests {
         let entries = store.list_workspaces().expect("list");
         assert_eq!(entries.len(), 1);
         assert!(entries[0].folders.is_empty());
+    }
+
+    #[test]
+    fn update_workspace_applies_the_edit_and_saves() {
+        let (store, _dir) = open_test_store();
+        let entry = make_entry("ws-1", "Before", &["/a"]);
+        store.save_workspace(&entry).expect("save");
+
+        store
+            .update_workspace("ws-1", |ws| ws.name = "After".to_string())
+            .expect("update");
+
+        let entries = store.list_workspaces().expect("list");
+        assert_eq!(
+            entries,
+            vec![WorkspaceEntry {
+                name: "After".to_string(),
+                ..entry
+            }]
+        );
+    }
+
+    #[test]
+    fn update_workspace_fails_for_an_unknown_id_and_saves_nothing() {
+        let (store, _dir) = open_test_store();
+        let first = make_entry("ws-1", "First", &["/a"]);
+        let second = make_entry("ws-2", "Second", &["/b"]);
+        store.save_workspace(&first).expect("save 1");
+        store.save_workspace(&second).expect("save 2");
+
+        let result = store.update_workspace("ws-missing", |ws| ws.name = "Changed".to_string());
+
+        let error = result.expect_err("unknown id");
+        assert!(format!("{error:#}").contains("ws-missing"));
+        assert_eq!(store.list_workspaces().expect("list"), vec![first, second]);
+    }
+
+    #[test]
+    fn update_workspace_fails_and_saves_nothing_when_the_list_cant_be_read() {
+        let storage = crate::test_storage::SharedMemoryStorage::new();
+        let entry = make_entry("ws-1", "Stored", &["/a"]);
+        let store = WorkspaceStore::from_database(storage.open_database().unwrap()).unwrap();
+        store.save_workspace(&entry).expect("save");
+        storage.fail_reads(true);
+
+        let result = store.update_workspace("ws-1", |ws| ws.name = "Changed".to_string());
+
+        let error = result.expect_err("list read fails");
+        assert!(format!("{error:#}").contains("injected read failure"));
+        drop(store);
+        storage.fail_reads(false);
+        let reopened = WorkspaceStore::from_database(storage.open_database().unwrap()).unwrap();
+        assert_eq!(reopened.list_workspaces().expect("list"), vec![entry]);
     }
 
     #[test]

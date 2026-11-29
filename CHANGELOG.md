@@ -39,6 +39,14 @@
 - **Help > Problems no longer overwrites older entries when the problem log can't be read at startup.** A failed
   read restarted the entry numbering at 1, so each new problem replaced an old one. The problem log now stays off
   for that session instead, and the Problems icon in the activity bar is dimmed while the log can't be read.
+- **Workspace changes that can't be saved are no longer shown as saved.** When the workspace database couldn't be
+  read, adding or removing a folder or renaming the workspace changed the sidebar but saved nothing, so the change
+  was gone after a restart. These changes now show only once saved; otherwise the sidebar stays as it was and Help >
+  Problems says why. When a renamed folder is a workspace root and its new path can't be saved, Help > Problems says
+  so.
+- **Help > Problems says when it can't read the problem log** instead of "No problems recorded." The Help menu entry
+  now shows when the problem log is unavailable, as the activity-bar icon does, and both show it as soon as a new
+  problem couldn't be saved to the log.
 - **Closing rust-pad asks before it drops unsaved changes.** Closing the window (its close button, Alt+F4, File >
   Exit or the taskbar, also while minimized) dropped unsaved edits to an opened file without a word: the next start
   reopened the file from disk, and its undo history didn't carry over. Unsaved new tabs went the same way when Restore

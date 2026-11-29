@@ -103,6 +103,31 @@ fn try_watch_folder(watcher: &mut Option<WorkspaceWatcher>, folder_path: &Path) 
     }
 }
 
+/// Advice to restart rust-pad after a workspace change couldn't be saved.
+/// After its first I/O failure redb refuses every access until the database is
+/// reopened, and a restart reopens it.
+const RESTART_HINT: &str =
+    "If this keeps happening, restart rust-pad to reopen the workspace database.";
+
+/// Reports a workspace edit that wasn't saved: a structured warning with the
+/// error chain, and `message` followed by `error` in Help > Problems.
+///
+/// The cause goes last because redb's own error text ends in a period.
+fn report_unsaved_workspace_edit(
+    workspace_id: &str,
+    edit: &'static str,
+    message: &str,
+    error: &anyhow::Error,
+) {
+    tracing::warn!(
+        workspace_id,
+        edit,
+        error = %format!("{error:#}"),
+        "Workspace edit not saved"
+    );
+    crate::problem_log::log_problem(&format!("{message} Cause: {error:#}"));
+}
+
 /// Rewrites workspace-root paths after `old` was renamed to `new`, so roots
 /// that *are* the renamed folder (or live under it) track the new location.
 /// Returns the count of roots changed. Pure: touches only the passed slice.
@@ -561,17 +586,18 @@ impl App {
             return;
         }
 
-        // Update store
         let folder_str = folder_path.to_string_lossy().into_owned();
-        let mut entries = store.list_workspaces().unwrap_or_default();
-        if let Some(ws) = entries.iter_mut().find(|e| e.id == ws_id) {
-            ws.folders.push(folder_str);
-            if let Err(e) = store.save_workspace(ws) {
-                crate::problem_log::warn_problem(&format!(
-                    "Failed to save workspace after adding folder: {e}"
-                ));
-                return;
-            }
+        if let Err(e) = store.update_workspace(&ws_id, |ws| ws.folders.push(folder_str)) {
+            report_unsaved_workspace_edit(
+                &ws_id,
+                "add_folder",
+                &format!(
+                    "Folder '{}' was not added: the workspace couldn't be saved. {RESTART_HINT}",
+                    folder_path.display()
+                ),
+                &e,
+            );
+            return;
         }
 
         // Scan, watch, and add to tree
@@ -605,6 +631,21 @@ impl App {
             return;
         };
 
+        let folder_str = path.to_string_lossy().into_owned();
+        if let Err(e) = store.update_workspace(&ws_id, |ws| ws.folders.retain(|f| f != &folder_str))
+        {
+            report_unsaved_workspace_edit(
+                &ws_id,
+                "remove_folder",
+                &format!(
+                    "Folder '{}' was not removed: the workspace couldn't be saved. {RESTART_HINT}",
+                    path.display()
+                ),
+                &e,
+            );
+            return;
+        }
+
         // Stop watching
         if let Some(ref mut w) = self.workspace_sidebar.watcher {
             let _ = w.unwatch(path);
@@ -612,19 +653,6 @@ impl App {
 
         // Remove from tree
         self.workspace_sidebar.tree.retain(|r| r.path != path);
-
-        // Update store
-        let folder_str = path.to_string_lossy().into_owned();
-        let mut entries = store.list_workspaces().unwrap_or_default();
-        if let Some(ws) = entries.iter_mut().find(|e| e.id == ws_id) {
-            ws.folders.retain(|f| f != &folder_str);
-            if let Err(e) = store.save_workspace(ws) {
-                tracing::warn!(
-                    error = %format!("{e:#}"),
-                    "Failed to save workspace after removing folder"
-                );
-            }
-        }
     }
 
     /// Renames the active workspace.
@@ -633,12 +661,17 @@ impl App {
             return;
         };
 
-        let mut entries = store.list_workspaces().unwrap_or_default();
-        if let Some(ws) = entries.iter_mut().find(|e| e.id == id) {
-            ws.name = new_name.to_string();
-            if let Err(e) = store.save_workspace(ws) {
-                tracing::warn!(error = %format!("{e:#}"), "Failed to rename workspace");
-            }
+        if let Err(e) = store.update_workspace(id, |ws| ws.name = new_name.to_string()) {
+            report_unsaved_workspace_edit(
+                id,
+                "rename",
+                &format!(
+                    "The workspace was not renamed to '{new_name}': it couldn't be saved. \
+                     {RESTART_HINT}"
+                ),
+                &e,
+            );
+            return;
         }
 
         if self.workspace_sidebar.workspace_id.as_deref() == Some(id) {
@@ -877,11 +910,11 @@ impl App {
             .filter(|(old, root)| *old != &root.path)
             .map(|(old, root)| (old.clone(), root.path.clone()))
             .collect();
-        for (old_root, new_root) in rewatch {
+        for (old_root, new_root) in &rewatch {
             if let Some(w) = self.workspace_sidebar.watcher.as_mut() {
-                let _ = w.unwatch(&old_root);
+                let _ = w.unwatch(old_root);
             }
-            try_watch_folder(&mut self.workspace_sidebar.watcher, &new_root);
+            try_watch_folder(&mut self.workspace_sidebar.watcher, new_root);
         }
 
         // Re-scan so duplicate rows re-read the renamed folder's contents.
@@ -892,15 +925,29 @@ impl App {
             self.workspace_store.as_ref(),
             self.workspace_sidebar.workspace_id.clone(),
         ) {
-            let mut entries = store.list_workspaces().unwrap_or_default();
-            if let Some(ws) = entries.iter_mut().find(|e| e.id == ws_id) {
+            if let Err(e) = store.update_workspace(&ws_id, |ws| {
                 rewrite_folder_strings(&mut ws.folders, old_path, new_path);
-                if let Err(e) = store.save_workspace(ws) {
-                    tracing::warn!(
-                        error = %format!("{e:#}"),
-                        "Failed to persist workspace after folder rename"
-                    );
-                }
+            }) {
+                // The store may still hold paths from before an earlier rename
+                // whose save also failed, so the message names only the roots'
+                // new paths, never the paths a restart will list.
+                let moved_roots = rewatch
+                    .iter()
+                    .map(|(_, new_root)| format!("'{}'", new_root.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                report_unsaved_workspace_edit(
+                    &ws_id,
+                    "root_rename",
+                    &format!(
+                        "Renamed '{}' to '{}', but the workspace couldn't save the new folder \
+                         paths. After a restart the workspace lists their earlier paths as \
+                         unavailable; remove each unavailable folder and add {moved_roots}.",
+                        old_path.display(),
+                        new_path.display()
+                    ),
+                    &e,
+                );
             }
         }
 
@@ -1355,6 +1402,7 @@ impl App {
 mod tests {
     use super::super::tests::app_with_workspace;
     use super::*;
+    use rust_pad_config::test_storage::SharedMemoryStorage;
 
     fn modified_events(path: &Path, count: usize) -> Vec<FsEvent> {
         (0..count)
@@ -3012,7 +3060,138 @@ mod tests {
         assert_eq!(folders[2], "/ws/ab", "sibling prefix untouched");
     }
 
+    /// An App over a workspace store on `SharedMemoryStorage`, with a
+    /// workspace named `name` created and active.
+    fn app_on_switchable_store(name: &str) -> (App, SharedMemoryStorage, String) {
+        let storage = SharedMemoryStorage::new();
+        let mut app = super::super::tests::test_app();
+        app.workspace_store =
+            Some(WorkspaceStore::from_database(storage.open_database().unwrap()).unwrap());
+        app.create_workspace(name);
+        let ws_id = app.workspace_sidebar.workspace_id.clone().unwrap();
+        (app, storage, ws_id)
+    }
+
+    /// Drops the App's store (poisoned by an injected failure), switches
+    /// reads back on and returns workspace `id` as a fresh database reads it.
+    fn stored_workspace(app: &mut App, storage: &SharedMemoryStorage, id: &str) -> WorkspaceEntry {
+        drop(app.workspace_store.take());
+        storage.fail_reads(false);
+        WorkspaceStore::from_database(storage.open_database().unwrap())
+            .unwrap()
+            .list_workspaces()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn add_folder_is_not_shown_when_the_workspace_cant_be_saved() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("AddUnsaved");
+        let kept = tempfile::tempdir().unwrap();
+        let added = tempfile::tempdir().unwrap();
+        app.add_folder_path_to_workspace(kept.path());
+        let needle = format!(
+            "'{}' was not added: the workspace couldn't be saved",
+            added.path().display()
+        );
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&needle, || app.add_folder_path_to_workspace(added.path()));
+
+        assert_eq!(app.workspace_sidebar.tree.len(), 1);
+        let stored = stored_workspace(&mut app, &storage, &ws_id);
+        assert_eq!(stored.folders, vec![kept.path().to_string_lossy()]);
+    }
+
+    #[test]
+    fn remove_folder_keeps_the_folder_when_the_workspace_cant_be_saved() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("RemoveUnsaved");
+        let folder = tempfile::tempdir().unwrap();
+        app.add_folder_path_to_workspace(folder.path());
+        let needle = format!("'{}' was not removed", folder.path().display());
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&needle, || app.remove_folder_from_workspace(folder.path()));
+
+        assert_eq!(app.workspace_sidebar.tree.len(), 1);
+        assert_eq!(app.workspace_sidebar.tree[0].path, folder.path());
+        let stored = stored_workspace(&mut app, &storage, &ws_id);
+        assert_eq!(stored.folders, vec![folder.path().to_string_lossy()]);
+    }
+
+    #[test]
+    fn rename_workspace_keeps_the_old_name_when_it_cant_be_saved() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("RenameUnsaved");
+        let new_name = "RenameUnsaved renamed while reads fail";
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&format!("was not renamed to '{new_name}'"), || {
+            app.rename_workspace(&ws_id, new_name)
+        });
+
+        assert_eq!(app.workspace_sidebar.workspace_name, "RenameUnsaved");
+        assert_eq!(
+            stored_workspace(&mut app, &storage, &ws_id).name,
+            "RenameUnsaved"
+        );
+    }
+
     // ── propagate_root_rename (folder that is a workspace root) ───────
+
+    #[test]
+    fn root_rename_reports_when_the_new_path_cant_be_saved() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("RootRenameUnsaved");
+        let parent = tempfile::tempdir().unwrap();
+        let old = parent.path().join("proj");
+        std::fs::create_dir(&old).unwrap();
+        app.add_folder_path_to_workspace(&old);
+        let new = parent.path().join("renamed");
+        let needle = format!(
+            "earlier paths as unavailable; remove each unavailable folder and add '{}'.",
+            new.display()
+        );
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&needle, || app.rename_entry_in_workspace(&old, "renamed"));
+
+        assert_eq!(app.workspace_sidebar.tree[0].path, new);
+        let stored = stored_workspace(&mut app, &storage, &ws_id);
+        assert_eq!(stored.folders, vec![old.to_string_lossy()]);
+    }
+
+    #[test]
+    fn root_rename_names_every_moved_root_when_the_save_fails() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("NestedRootRenameUnsaved");
+        let parent = tempfile::tempdir().unwrap();
+        let sub = parent.path().join("sub");
+        let roots = [parent.path().to_path_buf(), sub.join("a"), sub.join("b")];
+        std::fs::create_dir_all(&roots[1]).unwrap();
+        std::fs::create_dir_all(&roots[2]).unwrap();
+        for root in &roots {
+            app.add_folder_path_to_workspace(root);
+        }
+        app.workspace_sidebar.watcher = None;
+        let moved = parent.path().join("sub2");
+        let needle = format!(
+            "add '{}', '{}'.",
+            moved.join("a").display(),
+            moved.join("b").display()
+        );
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&needle, || app.rename_entry_in_workspace(&sub, "sub2"));
+
+        let stored = stored_workspace(&mut app, &storage, &ws_id);
+        assert_eq!(
+            stored.folders,
+            roots
+                .iter()
+                .map(|r| r.to_string_lossy())
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn rename_root_folder_repoints_tree_selection_and_store() {

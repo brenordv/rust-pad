@@ -466,9 +466,7 @@ impl WorkspaceSidebar {
         if response.lost_focus() {
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 if let Some(id) = &self.workspace_id {
-                    let new_name = buf.clone();
-                    *action = SidebarAction::RenameWorkspace(id.clone(), new_name.clone());
-                    self.workspace_name.clone_from(&new_name);
+                    *action = SidebarAction::RenameWorkspace(id.clone(), buf.clone());
                 }
                 self.rename_just_confirmed = true;
             }
@@ -3046,5 +3044,45 @@ mod tests {
                 .is_some(),
             "control characters must be replaced with U+FFFD"
         );
+    }
+
+    #[test]
+    fn workspace_rename_enter_emits_the_action_and_leaves_the_shown_name() {
+        let mut sidebar = WorkspaceSidebar::new();
+        sidebar.workspace_id = Some("ws-1".to_string());
+        sidebar.workspace_name = "Stored".to_string();
+        sidebar.rename_buffer = Some("Renamed".to_string());
+        let (chrome_theme, metrics) = test_chrome_and_metrics();
+        let mut fonts_ready = false;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(300.0, 400.0))
+            .build_ui_state(
+                move |ui, state: &mut (WorkspaceSidebar, Option<SidebarAction>)| {
+                    if !fonts_ready {
+                        register_semibold_alias(ui.ctx());
+                        fonts_ready = true;
+                        return;
+                    }
+                    let action = state.0.show(ui, &chrome_theme, &metrics);
+                    if action != SidebarAction::None {
+                        state.1 = Some(action);
+                    }
+                },
+                (sidebar, None),
+            );
+        harness.run_steps(3);
+
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+
+        let (sidebar, action) = harness.state();
+        assert_eq!(
+            action,
+            &Some(SidebarAction::RenameWorkspace(
+                "ws-1".to_string(),
+                "Renamed".to_string()
+            ))
+        );
+        assert_eq!(sidebar.workspace_name, "Stored");
     }
 }

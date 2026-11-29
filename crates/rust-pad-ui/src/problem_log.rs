@@ -17,6 +17,10 @@ static STORE: OnceLock<Arc<ProblemStore>> = OnceLock::new();
 /// Set while the store's unread count can't be read.
 static UNREAD_COUNT_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// Set once recording a new problem in the problem store has failed this
+/// run; never cleared.
+static RECORDING_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Set when the store couldn't open because another handle held it,
 /// which means another rust-pad window is using the same data folder.
 static HELD_ELSEWHERE: AtomicBool = AtomicBool::new(false);
@@ -97,14 +101,36 @@ pub fn store() -> Option<&'static Arc<ProblemStore>> {
     STORE.get()
 }
 
-/// Records a problem entry. Falls back to `tracing::warn!` when the
-/// store is unavailable.
+/// Records a problem entry. Does nothing when the store is unavailable. A
+/// failed record marks the problem log degraded for the rest of the run.
 pub fn log_problem(message: &str) {
     if let Some(s) = STORE.get() {
-        if let Err(e) = s.add_entry(message) {
-            tracing::warn!(error = %format!("{e:#}"), "Failed to write problem log entry");
-        }
+        note_record_result(s.add_entry(message), message, &RECORDING_FAILED);
     }
+}
+
+/// Sets `failed` and logs a warning carrying `problem` when `result` holds
+/// an error; does nothing on success, so `failed` is never cleared here.
+///
+/// Calls only `tracing`, never [`log_problem`], so a failed record can't
+/// recurse into another one.
+fn note_record_result(result: anyhow::Result<()>, problem: &str, failed: &AtomicBool) {
+    // Best-effort: no caller's result depends on the record. The warning
+    // carries the problem text because, with the store refusing it, that
+    // line is the only copy.
+    if let Err(e) = result {
+        failed.store(true, Ordering::Relaxed);
+        tracing::warn!(
+            error = %format!("{e:#}"),
+            problem,
+            "Failed to record a problem"
+        );
+    }
+}
+
+/// Returns `true` once recording a new problem has failed this run.
+pub fn recording_failed() -> bool {
+    RECORDING_FAILED.load(Ordering::Relaxed)
 }
 
 /// Emits `message` at warn level via `tracing` and also persists it to
@@ -136,10 +162,20 @@ pub fn unread_count() -> usize {
     }
 }
 
-/// Returns `true` when the problem store is missing or its unread count
-/// can't currently be read.
+/// Returns `true` when the problem store is missing, its unread count can't
+/// currently be read, or recording a new problem has failed this run.
 pub fn is_degraded() -> bool {
-    STORE.get().is_none() || UNREAD_COUNT_WARNED.load(Ordering::Relaxed)
+    degraded(
+        STORE.get().is_some(),
+        UNREAD_COUNT_WARNED.load(Ordering::Relaxed),
+        RECORDING_FAILED.load(Ordering::Relaxed),
+    )
+}
+
+/// Returns `true` unless the store is open, its reads work and no record
+/// has failed.
+fn degraded(store_open: bool, reads_failing: bool, recording_failed: bool) -> bool {
+    !store_open || reads_failing || recording_failed
 }
 
 /// Returns the count in `result`, or 0 when it holds an error.
@@ -366,6 +402,32 @@ mod tests {
 
         assert_eq!(count, 3);
         assert!(!warned.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn note_record_result_sets_the_flag_and_keeps_it() {
+        let failed = AtomicBool::new(false);
+
+        note_record_result(Err(anyhow::anyhow!("disk full")), "problem", &failed);
+        let after_failure = failed.load(Ordering::Relaxed);
+        note_record_result(Ok(()), "problem", &failed);
+
+        assert_eq!(
+            (after_failure, failed.load(Ordering::Relaxed)),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn degraded_reports_each_cause() {
+        let rows = [
+            degraded(true, false, false),
+            degraded(true, true, false),
+            degraded(true, false, true),
+            degraded(false, false, false),
+        ];
+
+        assert_eq!(rows, [false, true, true, true]);
     }
 
     #[test]

@@ -114,10 +114,7 @@ impl App {
                 "Another rust-pad window is using this data folder; this window won't keep \
                  its tabs, undo history or problems."
             }
-            (true, false) => {
-                "Another rust-pad window is using this data folder's problem log; this \
-                 window's problems aren't recorded."
-            }
+            (true, false) => super::problems_dialog::PROBLEM_LOG_HELD_ELSEWHERE,
             (false, _) => "Problem log unavailable",
         };
         let accessible_label = if item.degraded {
