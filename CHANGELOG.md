@@ -67,6 +67,9 @@
   Save & Close or Discard went on to prompt for every other modified tab. Close All now ends when its prompt is
   replaced. Closing a different modified tab while Close All is asking about one also ends Close All now; before,
   answering that tab's prompt went back to Close All.
+- **Help > Problems says when the sidebar can't watch a folder for changes.** A folder the file watcher couldn't
+  watch stopped refreshing without any sign in the app. The entry names the folder and, when the system's
+  file-watch limit is the cause, says so (on Linux, `fs.inotify.max_user_watches`).
 
 ### Updated
 - Bumped `egui`, `eframe` and `egui_kittest` from `0.34.3` to `0.36.2`. egui now shapes text with the font's

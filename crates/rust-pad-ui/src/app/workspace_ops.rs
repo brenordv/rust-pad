@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use rust_pad_config::{WorkspaceEntry, WorkspaceStore};
 
+use super::unwatched_folder::report_unwatched_folder;
 use super::App;
 use crate::workspace::scanner::scan_directory;
 use crate::workspace::sidebar::SidebarAction;
@@ -88,17 +89,12 @@ fn scan_workspace_folders(
     (tree, watcher)
 }
 
-/// Starts watching a folder if the watcher is available and the folder exists.
+/// Starts watching a folder if the watcher is available and the folder exists,
+/// and reports a folder that can't be watched.
 fn try_watch_folder(watcher: &mut Option<WorkspaceWatcher>, folder_path: &Path) {
     if let Some(ref mut w) = watcher {
         if folder_path.is_dir() {
-            if let Err(e) = w.watch(folder_path) {
-                tracing::warn!(
-                    path = %folder_path.display(),
-                    error = %format!("{e:#}"),
-                    "Failed to watch folder"
-                );
-            }
+            report_unwatched_folder(folder_path, w.watch(folder_path));
         }
     }
 }

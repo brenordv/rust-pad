@@ -33,6 +33,7 @@ mod status_bar;
 mod sync_scroll;
 mod tab_bar;
 mod theme_controller;
+mod unwatched_folder;
 mod view_state;
 pub(crate) mod workspace_ops;
 

@@ -128,6 +128,17 @@ fn drain_events(receiver: &Receiver<FsEvent>) -> Vec<FsEvent> {
     events
 }
 
+/// Returns `true` when `error` comes from a watch that reached a watch limit:
+/// the inotify watch limit on Linux (`fs.inotify.max_user_watches`), or
+/// notify's cap on FSEvents stream roots on macOS.
+pub(crate) fn is_watch_limit(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<notify::Error>()
+            .is_some_and(|e| matches!(e.kind, notify::ErrorKind::MaxFilesWatch))
+    })
+}
+
 impl WorkspaceWatcher {
     /// Creates a new workspace watcher with 500ms debounce.
     pub fn new() -> Result<Self> {
@@ -444,6 +455,24 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.starts_with("Filesystem watch error"), "{message}");
         assert!(message.contains("watch failed"), "{message}");
+    }
+
+    #[test]
+    fn is_watch_limit_is_true_for_a_watch_limit_error() {
+        let error = Err::<(), _>(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+            .context("Failed to watch directory: x")
+            .unwrap_err();
+
+        assert!(is_watch_limit(&error));
+    }
+
+    #[test]
+    fn is_watch_limit_is_false_for_another_notify_error() {
+        let error = Err::<(), _>(notify::Error::new(notify::ErrorKind::PathNotFound))
+            .context("Failed to watch directory: x")
+            .unwrap_err();
+
+        assert!(!is_watch_limit(&error));
     }
 
     #[test]
