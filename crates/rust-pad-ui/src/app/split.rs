@@ -339,10 +339,13 @@ impl App {
 
                 let response;
                 let activated_link;
+                let right_clicked_link;
+                let shown_doc_id;
                 #[cfg(test)]
                 let vscroll_track;
                 {
                     let doc = self.tabs.pane_active_doc_mut(pane);
+                    shown_doc_id = doc.id;
                     let mut editor = EditorWidget::new(
                         doc,
                         &self.theme_ctrl.theme,
@@ -359,6 +362,7 @@ impl App {
                     editor.bookmarks = Some(&self.bookmarks);
                     response = editor.show(ui);
                     activated_link = editor.activated_link.take();
+                    right_clicked_link = editor.right_clicked_link.take();
                     #[cfg(test)]
                     {
                         vscroll_track = editor.test_vscroll_track;
@@ -374,8 +378,11 @@ impl App {
                 }
                 self.editor_kbd_focus |= response.has_focus();
                 self.reclaim_kbd_on_editor_click(&response);
+                if response.secondary_clicked() {
+                    self.context_menu_link = right_clicked_link.map(|link| (shown_doc_id, link));
+                }
                 response.context_menu(|ui| {
-                    self.show_editor_context_menu(ui);
+                    self.show_editor_context_menu(ui, modal_dialog_open, shown_doc_id);
                 });
 
                 // Focused-pane indicator: 1px accent border around the pane.

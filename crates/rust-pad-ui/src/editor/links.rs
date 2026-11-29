@@ -1,8 +1,11 @@
 //! Clickable links in the editor widget: the per-frame link ranges, the
-//! underline drawn under each link, and the Ctrl+Click (Cmd+Click on macOS)
-//! gesture that reports a link through `EditorWidget::activated_link`.
+//! underline drawn under each link, the lookup of the link under a pointer
+//! position, and the gestures that use that lookup. A Ctrl+Click (Cmd+Click
+//! on macOS) reports a link through `EditorWidget::activated_link`, a
+//! right-click reports one through `EditorWidget::right_clicked_link`, and
+//! holding Ctrl (Cmd) over one shows the pointing-hand cursor.
 
-use egui::{PointerButton, Pos2, Rect, Response, Stroke, Ui};
+use egui::{CursorIcon, PointerButton, Pos2, Rect, Response, Stroke, Ui};
 
 use rust_pad_core::links::{find_links, link_at};
 
@@ -105,9 +108,9 @@ impl<'a> EditorWidget<'a> {
 
     /// Handles a link click. Returns true, and sets `activated_link`, when
     /// this frame's response is a single primary click with only Ctrl (Cmd on
-    /// macOS) held, inside the text area, on a link, while no modal dialog is
-    /// open. The caret, selection and secondary cursors are left as they are,
-    /// and the widget requests no focus.
+    /// macOS) held and [`Self::link_under_pointer`] finds a link at the click.
+    /// The caret, selection and secondary cursors are left as they are, and
+    /// the widget requests no focus.
     ///
     /// A Space/Enter click from the keyboard never counts: it isn't a
     /// pointer click and carries no pointer position.
@@ -120,9 +123,7 @@ impl<'a> EditorWidget<'a> {
         char_width: f32,
         wrap_map: Option<&WrapMap>,
     ) -> bool {
-        if !self.clickable_links
-            || self.modal_dialog_open
-            || !response.clicked_by(PointerButton::Primary)
+        if !response.clicked_by(PointerButton::Primary)
             || response.double_clicked()
             || response.triple_clicked()
             || !ui.input(|i| i.modifiers.command_only())
@@ -132,9 +133,6 @@ impl<'a> EditorWidget<'a> {
         let Some(pos) = response.interact_pointer_pos() else {
             return false;
         };
-        if !text_area.contains(pos) {
-            return false;
-        }
         match self.link_under_pointer(pos, text_area, line_height, char_width, wrap_map) {
             Some(url) => {
                 self.activated_link = Some(url);
@@ -144,9 +142,51 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Returns the link under the screen position `pos`, or `None` when the
-    /// pointer is below the last row, in a wrapped row's right margin, or not
-    /// on a link.
+    /// Shows the pointing-hand cursor while the pointer hovers a link that a
+    /// click at the same spot would open: only Ctrl (Cmd on macOS) held, no
+    /// drag in progress, and [`Self::link_under_pointer`] finds a link there.
+    pub(super) fn set_link_hover_cursor(
+        &self,
+        ui: &Ui,
+        response: &Response,
+        text_area: Rect,
+        line_height: f32,
+        char_width: f32,
+        wrap_map: Option<&WrapMap>,
+    ) {
+        if response.dragged() || !ui.input(|i| i.modifiers.command_only()) {
+            return;
+        }
+        let Some(pos) = response.hover_pos() else {
+            return;
+        };
+        if self
+            .link_under_pointer(pos, text_area, line_height, char_width, wrap_map)
+            .is_some()
+        {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+    }
+
+    /// Sets `right_clicked_link` to what [`Self::link_under_pointer`] finds
+    /// at this frame's interaction position, `None` when it finds nothing.
+    pub(super) fn record_right_clicked_link(
+        &mut self,
+        response: &Response,
+        text_area: Rect,
+        line_height: f32,
+        char_width: f32,
+        wrap_map: Option<&WrapMap>,
+    ) {
+        self.right_clicked_link = response.interact_pointer_pos().and_then(|pos| {
+            self.link_under_pointer(pos, text_area, line_height, char_width, wrap_map)
+        });
+    }
+
+    /// Returns the link under the screen position `pos`, or `None` when
+    /// `clickable_links` is off, a modal dialog is open, or the position is
+    /// outside the text area (the gutter or a scrollbar strip), below the
+    /// last row, in a wrapped row's right margin, or not on a link.
     ///
     /// On a full wrapped row the caret column at the row's end is also the
     /// next row's first char, so a click there returns the link that holds
@@ -160,6 +200,9 @@ impl<'a> EditorWidget<'a> {
         char_width: f32,
         wrap_map: Option<&WrapMap>,
     ) -> Option<String> {
+        if !self.clickable_links || self.modal_dialog_open || !text_area.contains(pos) {
+            return None;
+        }
         let visual_line = ((pos.y - text_area.min.y) / line_height + self.doc.scroll_y) as usize;
         if wrap_map.is_some_and(|wm| visual_line >= wm.total_visual_lines) {
             return None;
@@ -205,7 +248,7 @@ mod tests {
     use super::super::widget::{SCROLLBAR_WIDTH, TEXT_LEFT_PADDING};
     use super::*;
     use crate::editor::EditorTheme;
-    use crate::test_support::{command_modifiers, run_headless, run_headless_output};
+    use crate::test_support::{command_modifiers, run_headless_output};
 
     const LINE: &str = "see https://example.com now";
     const URL: &str = "https://example.com";
@@ -219,6 +262,12 @@ mod tests {
             shift: true,
             ..command_modifiers()
         }
+    }
+
+    struct FrameReport {
+        activated: Option<String>,
+        right_clicked: Option<String>,
+        cursor_icon: CursorIcon,
     }
 
     struct Harness {
@@ -270,10 +319,15 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Option<String> {
+            self.frame_report(events).activated
+        }
+
+        fn frame_report(&mut self, events: Vec<Event>) -> FrameReport {
             let raw = self.raw(events);
             let mut activated = None;
+            let mut right_clicked = None;
             let mut editor_rect = Rect::NOTHING;
-            run_headless(&self.ctx, raw, |ui| {
+            let output = run_headless_output(&self.ctx, raw, |ui| {
                 let mut editor = EditorWidget::new(&mut self.doc, &self.theme, None);
                 editor.show_line_numbers = self.line_numbers;
                 editor.show_special_chars = self.special_chars;
@@ -282,9 +336,14 @@ mod tests {
                 editor.clickable_links = self.clickable_links;
                 editor_rect = editor.show(ui).rect;
                 activated = editor.activated_link.take();
+                right_clicked = editor.right_clicked_link.take();
             });
             self.editor_rect = editor_rect;
-            activated
+            FrameReport {
+                activated,
+                right_clicked,
+                cursor_icon: output.platform_output.cursor_icon,
+            }
         }
 
         fn frame_shapes(&mut self) -> Vec<Shape> {
@@ -343,6 +402,55 @@ mod tests {
                 pressed,
                 modifiers,
             }
+        }
+
+        fn secondary_press(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        fn hover(&mut self, pos: Pos2, modifiers: Modifiers) -> CursorIcon {
+            self.frame(vec![
+                Event::ModifiersChanged(modifiers),
+                Event::PointerMoved(pos),
+            ]);
+            let icon = self.frame_report(vec![]).cursor_icon;
+            self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+            self.time += 1.0;
+            icon
+        }
+
+        fn right_click(&mut self, pos: Pos2) -> Option<String> {
+            let mut link = self
+                .frame_report(vec![Event::PointerMoved(pos)])
+                .right_clicked;
+            link = link.or(self
+                .frame_report(vec![Self::secondary_press(pos, true)])
+                .right_clicked);
+            link = link.or(self
+                .frame_report(vec![Self::secondary_press(pos, false)])
+                .right_clicked);
+            self.time += 1.0;
+            link
+        }
+
+        fn ctrl_drag_icon(&mut self, from: Pos2, to: Pos2) -> CursorIcon {
+            let modifiers = command_modifiers();
+            self.frame(vec![
+                Event::ModifiersChanged(modifiers),
+                Event::PointerMoved(from),
+            ]);
+            self.frame(vec![Self::press(from, modifiers, true)]);
+            self.frame(vec![Event::PointerMoved(to)]);
+            let icon = self.frame_report(vec![]).cursor_icon;
+            self.frame(vec![Self::press(to, modifiers, false)]);
+            self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+            self.time += 1.0;
+            icon
         }
 
         fn click(&mut self, pos: Pos2, modifiers: Modifiers) -> Option<String> {
@@ -649,5 +757,128 @@ mod tests {
 
         assert_eq!(underlines.len(), 2);
         assert!(underlines[0][0].y < underlines[1][0].y);
+    }
+
+    #[test]
+    fn ctrl_hover_on_a_link_shows_the_pointing_hand() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let pos = harness.point(0, 10);
+
+        let icon = harness.hover(pos, command_modifiers());
+
+        assert_eq!(icon, CursorIcon::PointingHand);
+    }
+
+    #[test]
+    fn hover_on_a_link_without_the_modifier_keeps_the_default_cursor() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let pos = harness.point(0, 10);
+
+        let icon = harness.hover(pos, Modifiers::NONE);
+
+        assert_eq!(icon, CursorIcon::Default);
+    }
+
+    #[test]
+    fn ctrl_shift_hover_on_a_link_keeps_the_default_cursor() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let pos = harness.point(0, 10);
+
+        let icon = harness.hover(pos, ctrl_shift());
+
+        assert_eq!(icon, CursorIcon::Default);
+    }
+
+    #[test]
+    fn ctrl_hover_on_a_link_while_a_modal_dialog_is_open_keeps_the_default_cursor() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let pos = harness.point(0, 10);
+        harness.modal_dialog_open = true;
+
+        let while_modal = harness.hover(pos, command_modifiers());
+        harness.modal_dialog_open = false;
+        let after_modal = harness.hover(pos, command_modifiers());
+
+        assert_eq!(while_modal, CursorIcon::Default);
+        assert_eq!(after_modal, CursorIcon::PointingHand);
+    }
+
+    #[test]
+    fn ctrl_hover_in_the_right_margin_of_a_full_wrapped_row_keeps_the_default_cursor() {
+        let row_chars = Harness::new("", true, true, 300.0).chars_per_row();
+        let text = format!("{}{URL}", "a".repeat(row_chars));
+        let mut harness = Harness::new(&text, true, true, 300.0);
+        let pos = Pos2::new(harness.editor_rect.max.x - 1.0, harness.point(0, 0).y);
+        let margin_col = ((pos.x - harness.text_left()) / harness.char_width()).round() as usize;
+        assert!(margin_col > row_chars);
+
+        let icon = harness.hover(pos, command_modifiers());
+
+        assert_eq!(icon, CursorIcon::Default);
+    }
+
+    #[test]
+    fn ctrl_drag_onto_a_link_keeps_the_default_cursor() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let from = harness.point(0, 1);
+        let to = harness.point(0, 10);
+
+        let icon = harness.ctrl_drag_icon(from, to);
+
+        assert!(harness.doc.cursor.selection_anchor.is_some());
+        assert_eq!(icon, CursorIcon::Default);
+    }
+
+    #[test]
+    fn right_click_on_a_link_reports_it_and_moves_the_caret() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let pos = harness.point(0, 10);
+
+        let link = harness.right_click(pos);
+
+        assert_eq!(link.as_deref(), Some(URL));
+        assert_eq!(harness.doc.cursor.position, Position::new(0, 10));
+        assert_eq!(harness.doc.cursor.selection_anchor, None);
+    }
+
+    #[test]
+    fn right_click_on_a_link_with_the_setting_off_reports_no_link_and_moves_the_caret() {
+        let mut harness = Harness::new(LINE, false, false, 800.0);
+        let pos = harness.point(0, 10);
+
+        let link = harness.right_click(pos);
+
+        assert_eq!(link, None);
+        assert_eq!(harness.doc.cursor.position, Position::new(0, 10));
+    }
+
+    #[test]
+    fn right_click_on_a_link_while_a_modal_dialog_is_open_reports_no_link() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let pos = harness.point(0, 10);
+        harness.modal_dialog_open = true;
+
+        let while_modal = harness.right_click(pos);
+        harness.modal_dialog_open = false;
+        let after_modal = harness.right_click(pos);
+
+        assert_eq!(while_modal, None);
+        assert_eq!(after_modal.as_deref(), Some(URL));
+    }
+
+    #[test]
+    fn right_click_on_a_link_inside_the_selection_reports_it_and_keeps_the_selection() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        harness.doc.cursor.select_all(&harness.doc.buffer);
+        let anchor = harness.doc.cursor.selection_anchor;
+        let caret = harness.doc.cursor.position;
+        assert!(anchor.is_some());
+        let pos = harness.point(0, 10);
+
+        let link = harness.right_click(pos);
+
+        assert_eq!(link.as_deref(), Some(URL));
+        assert_eq!(harness.doc.cursor.selection_anchor, anchor);
+        assert_eq!(harness.doc.cursor.position, caret);
     }
 }

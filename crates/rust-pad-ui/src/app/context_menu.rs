@@ -3,7 +3,9 @@
 //! Provides standard clipboard actions (Cut, Copy, Paste, Delete),
 //! selection actions (Select All, Invert Selection), and scoped
 //! text operations (Convert Case, Line Operations) that can apply
-//! to either the entire document or the current selection.
+//! to either the entire document or the current selection. While
+//! Clickable links is on, a right-click on a link also offers Open Link
+//! and Copy Link at the top.
 
 use eframe::egui;
 use rust_pad_core::line_ops::{CaseConversion, SortOrder, TrimMode};
@@ -20,8 +22,15 @@ pub(crate) enum OperationScope {
 }
 
 impl App {
-    /// Renders the editor area context menu (right-click menu).
-    pub(crate) fn show_editor_context_menu(&mut self, ui: &mut egui::Ui) {
+    /// Renders the editor area context menu (right-click menu) of the editor
+    /// that shows the document `shown_doc_id` this frame.
+    pub(crate) fn show_editor_context_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        modal_dialog_open: bool,
+        shown_doc_id: u64,
+    ) {
+        self.show_link_menu_entries(ui, modal_dialog_open, shown_doc_id);
         let has_selection = self.tabs.active_doc().selected_text().is_some();
 
         if ui
@@ -66,6 +75,38 @@ impl App {
         ui.add_enabled_ui(has_selection, |ui| {
             self.show_operations_submenu(ui, OperationScope::Selection);
         });
+    }
+
+    /// Draws Open Link and Copy Link, then a separator, for the link stored
+    /// in `context_menu_link`. Draws nothing while Clickable links is off,
+    /// while a modal dialog is open, or when the stored link belongs to a
+    /// document other than `shown_doc_id`.
+    fn show_link_menu_entries(
+        &mut self,
+        ui: &mut egui::Ui,
+        modal_dialog_open: bool,
+        shown_doc_id: u64,
+    ) {
+        if !self.clickable_links || modal_dialog_open {
+            return;
+        }
+        let Some(link) = self
+            .context_menu_link
+            .as_ref()
+            .filter(|(doc_id, _)| *doc_id == shown_doc_id)
+            .map(|(_, link)| link.clone())
+        else {
+            return;
+        };
+        if ui.button("Open Link").clicked() {
+            self.open_editor_link(&link);
+            ui.close();
+        }
+        if ui.button("Copy Link").clicked() {
+            self.copy_editor_link(&link);
+            ui.close();
+        }
+        ui.separator();
     }
 
     /// Renders the Convert Case + Line Operations submenus for a given scope.

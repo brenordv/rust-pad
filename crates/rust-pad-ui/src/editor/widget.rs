@@ -116,12 +116,17 @@ pub struct EditorWidget<'a> {
     /// Maximum allowed zoom level (global setting). Used to clamp per-document
     /// zoom when the user zooms via Ctrl+scroll.
     pub max_zoom_level: f32,
-    /// When true, `http://` and `https://` links are underlined and a
-    /// Ctrl+Click (Cmd+Click on macOS) on one sets `activated_link`.
+    /// When true, `http://` and `https://` links are underlined, a
+    /// Ctrl+Click (Cmd+Click on macOS) on one sets `activated_link`, a
+    /// right-click on one sets `right_clicked_link`, and holding Ctrl (Cmd)
+    /// over one shows the pointing-hand cursor.
     pub clickable_links: bool,
     /// The link the user Ctrl+Clicked (Cmd+Clicked on macOS) during the last
     /// `show`, or `None`. The widget reports the link and never opens it.
     pub activated_link: Option<String>,
+    /// The link under the pointer when the user right-clicked during the last
+    /// `show`, or `None`. The widget reports the link and never opens it.
+    pub right_clicked_link: Option<String>,
     /// Document char ranges `(start, end)` of the links on the visible lines
     /// this frame. Empty when `clickable_links` is off.
     pub(super) link_ranges: Vec<(usize, usize)>,
@@ -153,6 +158,7 @@ impl<'a> EditorWidget<'a> {
             max_zoom_level: 15.0,
             clickable_links: false,
             activated_link: None,
+            right_clicked_link: None,
             link_ranges: Vec::new(),
             #[cfg(test)]
             test_vscroll_track: None,
@@ -488,6 +494,16 @@ impl<'a> EditorWidget<'a> {
         wrap_map: Option<&WrapMap>,
         pointer_on_scrollbar: bool,
     ) {
+        if !pointer_on_scrollbar {
+            self.set_link_hover_cursor(
+                ui,
+                response,
+                layout.text_area,
+                layout.line_height,
+                layout.char_width,
+                wrap_map,
+            );
+        }
         if !pointer_on_scrollbar
             && self.take_link_click(
                 ui,
@@ -512,6 +528,13 @@ impl<'a> EditorWidget<'a> {
         }
         // Right-click: position cursor if clicking outside existing selection
         if response.secondary_clicked() && !pointer_on_scrollbar {
+            self.record_right_clicked_link(
+                response,
+                layout.text_area,
+                layout.line_height,
+                layout.char_width,
+                wrap_map,
+            );
             if let Some(pos) = response.interact_pointer_pos() {
                 if layout.text_area.contains(pos) {
                     let click_pos = self.screen_to_position(

@@ -48,10 +48,10 @@ simple, stable, and fast as possible.
 - **Auto-indent**: pressing Enter inherits the leading whitespace from the current line
 - **Bracket matching**: highlights matching `()`, `[]`, `{}` pairs when the cursor is adjacent to a bracket
 - **Bookmarks**: toggle (`Ctrl+F2`), navigate (`F2 / Shift+F2`), clear all. Bookmarked lines display a blue circle indicator in the gutter
-- **Context menu**: right-click for clipboard actions, selection operations, case conversion, and line operations scoped to selection or entire document
+- **Context menu**: right-click for clipboard actions, selection operations, case conversion, and line operations scoped to selection or entire document. With Clickable links on, a right-click on a link also offers Open Link and Copy Link at the top
 - **Syntax highlighting** (via syntect) with a per-theme color scheme; see the `syntax_theme` setting below
 - **Go to Line** dialog (`Ctrl+G`)
-- **Clickable links** (off by default; turn on in Settings → Editor): `http://` and `https://` links are underlined in the theme's link color, and `Ctrl+Click` (`Cmd+Click` on macOS) opens one in the system's default app for it. A plain click still places the caret
+- **Clickable links** (off by default; turn on in Settings → Editor): `http://` and `https://` links are underlined in the theme's link color, and `Ctrl+Click` (`Cmd+Click` on macOS) opens one in the system's default app for it. Holding `Ctrl` (`Cmd` on macOS) over a link shows the pointing-hand cursor, and a right-click on a link offers Open Link and Copy Link. A plain click still places the caret
 
 ### Tab Management
 - **Pin tabs**: right-click → "Pin Tab" to anchor important tabs to the left of the bar (marked with a pin icon). Pinned tabs are skipped by bulk close operations
@@ -264,7 +264,7 @@ The config file is created automatically on the first launch with default values
 |---------------------------|--------|-------------------------------|-----------------------------------------------------------------------------------------------------------------------|
 | `auto_save_enabled`       | bool   | `false`                       | Enable periodic auto-save for file-backed documents.                                                                  |
 | `auto_save_interval_secs` | int    | `30`                          | Seconds between auto-saves (minimum 5).                                                                               |
-| `clickable_links`         | bool   | `false`                       | Underline `http://` and `https://` links in the editor and open one with Ctrl+Click, Cmd+Click on macOS (Settings → Editor). |
+| `clickable_links`         | bool   | `false`                       | Underline `http://` and `https://` links in the editor, open one with Ctrl+Click, Cmd+Click on macOS, and offer Open Link and Copy Link when one is right-clicked (Settings → Editor). |
 | `current_theme`           | string | `"System"`                    | Active theme name. `"System"` follows the OS dark/light preference (resolving to Aurora Dark/Light). Can be any built-in or custom theme name. |
 | `current_zoom_level`      | float  | `1.0`                         | Current zoom multiplier (0.5 to `max_zoom_level`).                                                                    |
 | `default_extension`       | string | `""`                          | Default file extension for new untitled tabs (e.g. `"txt"`, `"md"`). Empty means none.                                |
@@ -437,7 +437,8 @@ platform too; see [Configuration](#configuration).
 
 Keyboard shortcuts: on macOS, Cmd works in place of Ctrl in every key combination the
 [shortcut tables](#keyboard-shortcuts) list, except where macOS takes the combination first. Cmd+Tab
-switches apps, so use Ctrl+Tab for the next tab. On macOS a link opens with Cmd+Click.
+switches apps, so use Ctrl+Tab for the next tab. On macOS a link opens with Cmd+Click, and holding Cmd
+over a link shows the pointing-hand cursor.
 
 Quitting: when rust-pad closes without asking, the changes the next start can't bring back, such as
 unsaved edits to a file you opened, are lost, and Help → Problems names up to five of the affected tabs. Logging off or shutting down doesn't ask on any platform.

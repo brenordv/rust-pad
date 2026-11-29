@@ -8,6 +8,11 @@
   system's default app for it. It is off by default. A plain click, or a Ctrl+Click that isn't on a link, still
   places the caret. A link that isn't a valid web address, a link whose text also names a file or folder on this
   computer, and a link the system can't open are reported in Help → Problems instead of being opened.
+- **Open Link and Copy Link in the editor's right-click menu.** While Clickable links is on, a right-click on a
+  link adds both entries at the top of the menu. Open Link refuses the same links Ctrl+Click refuses, Copy Link
+  copies the link exactly as the document has it, and a copy that fails is reported in Help → Problems.
+- **Pointing-hand cursor over links.** While Clickable links is on, holding Ctrl (Cmd on macOS) over a link shows
+  the pointing hand, so you can see where a Ctrl+Click opens a link.
 
 ## [3.2.4]
 

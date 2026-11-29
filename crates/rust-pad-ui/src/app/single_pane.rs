@@ -48,8 +48,9 @@ impl App {
         // keys reach the sidebar's tree navigation. A click in the
         // editor reclaims ownership below.
         let sidebar_kbd_active = self.workspace_sidebar.kbd_active;
-        let (response, activated_link) = {
+        let (response, activated_link, right_clicked_link, shown_doc_id) = {
             let doc = self.tabs.active_doc_mut();
+            let shown_doc_id = doc.id;
             let mut editor = EditorWidget::new(
                 doc,
                 &self.theme_ctrl.theme,
@@ -65,7 +66,12 @@ impl App {
             editor.bookmarks = Some(&self.bookmarks);
             editor.auto_focus = !sidebar_kbd_active;
             let response = editor.show(ui);
-            (response, editor.activated_link.take())
+            (
+                response,
+                editor.activated_link.take(),
+                editor.right_clicked_link.take(),
+                shown_doc_id,
+            )
         };
         #[cfg(test)]
         {
@@ -81,8 +87,11 @@ impl App {
         // sidebar arrow navigation stops and the editor receives keys.
         self.reclaim_kbd_on_editor_click(&response);
 
+        if response.secondary_clicked() {
+            self.context_menu_link = right_clicked_link.map(|link| (shown_doc_id, link));
+        }
         response.context_menu(|ui| {
-            self.show_editor_context_menu(ui);
+            self.show_editor_context_menu(ui, modal_dialog_open, shown_doc_id);
         });
     }
 }
