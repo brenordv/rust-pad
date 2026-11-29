@@ -118,6 +118,9 @@ pub struct AppConfig {
     pub word_wrap: bool,
     pub show_special_chars: bool,
     pub show_line_numbers: bool,
+    /// Whether `http://` and `https://` links in the editor are underlined and
+    /// open in the system's default handler on Ctrl+Click (Cmd+Click on macOS).
+    pub clickable_links: bool,
     /// Whether the breadcrumb strip above the editor is shown.
     pub show_breadcrumb: bool,
     pub restore_open_files: bool,
@@ -197,6 +200,7 @@ impl Default for AppConfig {
             word_wrap: false,
             show_special_chars: false,
             show_line_numbers: true,
+            clickable_links: false,
             show_breadcrumb: true,
             restore_open_files: true,
             show_full_path_in_title: true,
@@ -1677,5 +1681,39 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(dir_entry_names(dir.path()), vec!["config.json".to_string()]);
+    }
+
+    // ── clickable_links ─────────────────────────────────────────────
+
+    #[test]
+    fn clickable_links_defaults_to_off() {
+        assert!(!AppConfig::default().clickable_links);
+    }
+
+    #[test]
+    fn clickable_links_loads_off_from_a_config_without_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"current_theme": "Dark", "word_wrap": true}"#).unwrap();
+
+        let config = AppConfig::load_or_create(&path);
+
+        assert!(config.word_wrap);
+        assert!(!config.clickable_links);
+    }
+
+    #[test]
+    fn clickable_links_on_survives_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = AppConfig {
+            clickable_links: true,
+            ..Default::default()
+        };
+
+        config.save(&path).unwrap();
+        let loaded = AppConfig::load_or_create(&path);
+
+        assert!(loaded.clickable_links);
     }
 }

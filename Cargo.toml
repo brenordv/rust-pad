@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/rust-pad", "crates/rust-pad-core", "crates/rust-pad-ui", "crates/rust-pad-mod-history", "crates/rust-pad-config"]
 
 [workspace.package]
-version = "3.2.4"
+version = "3.3.0"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["Breno RdV"]
@@ -51,4 +51,5 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 trash = "5.4.0"
 ttf-parser = "0.25.1"
+url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }

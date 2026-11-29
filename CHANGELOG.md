@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.3.0]
+
+### Added
+- **Clickable links.** With Settings → Editor → "Clickable links" turned on, every `http://` and `https://` link
+  in the editor is underlined in the theme's link color, and Ctrl+Click (Cmd+Click on macOS) opens it in the
+  system's default app for it. It is off by default. A plain click, or a Ctrl+Click that isn't on a link, still
+  places the caret. A link that isn't a valid web address, a link whose text also names a file or folder on this
+  computer, and a link the system can't open are reported in Help → Problems instead of being opened.
+
 ## [3.2.4]
 
 ### Added

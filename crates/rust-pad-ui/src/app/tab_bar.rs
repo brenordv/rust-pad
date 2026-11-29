@@ -1357,7 +1357,7 @@ fn render_pane_new_tab_button(ui: &mut egui::Ui, style: &TabStyle, actions: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::run_headless;
+    use crate::test_support::{register_ui_font_aliases, run_headless};
     use egui::{Pos2, Rect};
 
     /// Builds `count` non-overlapping tab rects of width 100 at y=0..32.
@@ -1372,26 +1372,6 @@ mod tests {
                 )
             })
             .collect()
-    }
-
-    /// Maps the named UI weight families onto the default proportional list
-    /// so tab titles lay out in a bare test context.
-    fn register_ui_font_aliases(ctx: &egui::Context) {
-        let mut fonts = egui::FontDefinitions::default();
-        let proportional = fonts
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
-        for name in [
-            crate::app::FONT_FAMILY_MEDIUM,
-            crate::app::FONT_FAMILY_SEMIBOLD,
-        ] {
-            fonts
-                .families
-                .insert(egui::FontFamily::Name(name.into()), proportional.clone());
-        }
-        ctx.set_fonts(fonts);
     }
 
     fn strip_screen_input() -> egui::RawInput {

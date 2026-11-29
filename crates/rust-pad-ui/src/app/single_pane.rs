@@ -13,7 +13,6 @@ use super::App;
 impl App {
     /// Renders the central panel content as one pane: the tab strip, the
     /// breadcrumb strip when it is enabled, and the active document's editor.
-    /// Called from the central panel closure when [`App::is_split`] is false.
     pub(crate) fn render_single_pane(
         &mut self,
         ui: &mut egui::Ui,
@@ -49,7 +48,7 @@ impl App {
         // keys reach the sidebar's tree navigation. A click in the
         // editor reclaims ownership below.
         let sidebar_kbd_active = self.workspace_sidebar.kbd_active;
-        let response = {
+        let (response, activated_link) = {
             let doc = self.tabs.active_doc_mut();
             let mut editor = EditorWidget::new(
                 doc,
@@ -59,16 +58,21 @@ impl App {
             editor.word_wrap = self.word_wrap;
             editor.show_special_chars = self.show_special_chars;
             editor.show_line_numbers = self.show_line_numbers;
+            editor.clickable_links = self.clickable_links;
             editor.dialog_open = dialog_open;
             editor.modal_dialog_open = modal_dialog_open;
             editor.max_zoom_level = self.theme_ctrl.max_zoom_level;
             editor.bookmarks = Some(&self.bookmarks);
             editor.auto_focus = !sidebar_kbd_active;
-            editor.show(ui)
+            let response = editor.show(ui);
+            (response, editor.activated_link.take())
         };
         #[cfg(test)]
         {
             self.test_single_pane_editor_rect = Some(response.rect);
+        }
+        if let Some(url) = activated_link {
+            self.open_editor_link(&url);
         }
 
         self.editor_kbd_focus = response.has_focus();

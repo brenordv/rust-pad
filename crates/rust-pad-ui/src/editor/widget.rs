@@ -20,7 +20,7 @@ use super::wrap_map::WrapMap;
 ///
 /// Uses a single allocation instead of the previous pattern of
 /// `l.to_string()` followed by `.trim_end_matches('\n').to_string()`.
-fn line_content_string(slice: ropey::RopeSlice<'_>) -> String {
+pub(super) fn line_content_string(slice: ropey::RopeSlice<'_>) -> String {
     let n = slice.len_chars();
     if n > 0 && slice.char(n - 1) == '\n' {
         slice.slice(..n - 1).to_string()
@@ -49,22 +49,22 @@ pub(crate) const SCROLLBAR_WIDTH: f32 = 14.0;
 pub(crate) const SCROLLBAR_MIN_THUMB: f32 = 20.0;
 
 /// Left padding inside the text area so content doesn't touch the gutter edge.
-const TEXT_LEFT_PADDING: f32 = 6.0;
+pub(super) const TEXT_LEFT_PADDING: f32 = 6.0;
 
 /// Per-segment rendering parameters shared between wrapped and non-wrapped paths.
-struct LineSegmentInfo<'a> {
+pub(super) struct LineSegmentInfo<'a> {
     /// Y position of this line/segment on screen.
     line_y: f32,
     /// The visible text content (full line for non-wrapped, segment for wrapped).
     content: &'a str,
     /// Document char offset where this segment starts.
-    segment_char_start: usize,
+    pub(super) segment_char_start: usize,
     /// Document char offset where this segment ends.
-    segment_char_end: usize,
+    pub(super) segment_char_end: usize,
     /// Whether the logical line ends with a newline.
     line_has_newline: bool,
     /// Horizontal scroll offset (0.0 for wrapped mode).
-    scroll_x: f32,
+    pub(super) scroll_x: f32,
     /// When `Some(idx)`, enables galley caching for this line index.
     cache_line_idx: Option<usize>,
     /// Full logical line content for syntax highlighting context (wrapped mode only).
@@ -116,6 +116,15 @@ pub struct EditorWidget<'a> {
     /// Maximum allowed zoom level (global setting). Used to clamp per-document
     /// zoom when the user zooms via Ctrl+scroll.
     pub max_zoom_level: f32,
+    /// When true, `http://` and `https://` links are underlined and a
+    /// Ctrl+Click (Cmd+Click on macOS) on one sets `activated_link`.
+    pub clickable_links: bool,
+    /// The link the user Ctrl+Clicked (Cmd+Clicked on macOS) during the last
+    /// `show`, or `None`. The widget reports the link and never opens it.
+    pub activated_link: Option<String>,
+    /// Document char ranges `(start, end)` of the links on the visible lines
+    /// this frame. Empty when `clickable_links` is off.
+    pub(super) link_ranges: Vec<(usize, usize)>,
     /// Test-only capture of the vertical scrollbar track computed during the
     /// last `show`. `None` means the editor decided it needs no vertical
     /// scrollbar. Split-view tests read this to assert each pane renders its
@@ -142,6 +151,9 @@ impl<'a> EditorWidget<'a> {
             bookmarks: None,
             auto_focus: true,
             max_zoom_level: 15.0,
+            clickable_links: false,
+            activated_link: None,
+            link_ranges: Vec::new(),
             #[cfg(test)]
             test_vscroll_track: None,
         }
@@ -476,6 +488,18 @@ impl<'a> EditorWidget<'a> {
         wrap_map: Option<&WrapMap>,
         pointer_on_scrollbar: bool,
     ) {
+        if !pointer_on_scrollbar
+            && self.take_link_click(
+                ui,
+                response,
+                layout.text_area,
+                layout.line_height,
+                layout.char_width,
+                wrap_map,
+            )
+        {
+            return;
+        }
         if !pointer_on_scrollbar && (response.clicked() || response.drag_started()) {
             self.handle_mouse_click(ui, response, layout, wrap_map);
             response.request_focus();
@@ -698,6 +722,13 @@ impl<'a> EditorWidget<'a> {
                 syntax_name_hash,
             );
         }
+
+        self.collect_link_ranges(
+            wrap_map,
+            layout.visible_lines,
+            total_lines,
+            total_visual_lines,
+        );
 
         // Track the visible logical line range for cache pruning.
         // Saturating math: `scroll_y` is only clamped AFTER rendering, so an
@@ -1059,6 +1090,21 @@ impl<'a> EditorWidget<'a> {
                 info.cache_line_idx,
                 info.full_line_for_highlight,
                 info.segment_byte_start,
+            );
+        }
+
+        if !self.link_ranges.is_empty() {
+            let row_height = painter.fonts_mut(|f| f.row_height(font_id));
+            let underline_y =
+                (info.line_y + Self::text_top_offset(painter, font_id, line_height) + row_height)
+                    .min(info.line_y + line_height);
+            self.render_link_underlines(
+                painter,
+                text_area,
+                info,
+                char_width,
+                x_positions.as_deref(),
+                underline_y,
             );
         }
 
@@ -1771,7 +1817,7 @@ impl<'a> EditorWidget<'a> {
 
     /// Converts screen position to document position.
     /// When a `WrapMap` is provided, uses wrapped coordinates.
-    fn screen_to_position(
+    pub(super) fn screen_to_position(
         &self,
         screen_pos: Pos2,
         text_area: Rect,

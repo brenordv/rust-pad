@@ -43,7 +43,7 @@ simple, stable, and fast as possible.
 - **Find/Replace** with regex support and search across the current tab, all open tabs, or a folder on disk. It opens as a separate, draggable window that you can move anywhere, including outside the main window (on platforms without multi-window support it falls back to an in-app dialog). Non-modal, so editing stays enabled; it auto-focuses the find field on open, pre-fills it with the current single-line selection, scrolls the viewport to the active match, and offers a session search-history dropdown. Enter or `F3` jumps to the next match and `Shift+F3` to the previous, so you can cycle through occurrences from the keyboard
 - **Find All results panel**: the **Find All** button lists every match in a panel above the status bar. The Scope selector chooses the current tab, all open tabs, or a folder; in the Folder scope a **Choose Folder...** button picks the folder to search. Each result shows `location:line  text`; double-click a result to jump to it, opening the file first for folder matches. When a folder search hits a limit, the panel reports how many results were truncated and how many files were skipped
 - **Search in Folder**: search the contents of every text file under a folder without opening them. Right-click a folder (or the workspace root) in the sidebar, or a file tab, and choose "Search in Folder..."; or select the Folder scope in Find/Replace. The search runs off the UI thread, skips binary and oversized files and VCS metadata (`.git`, `.hg`, `.svn`), stays within the chosen folder (symlinks and junctions pointing outside it are not followed), and is bounded so a huge tree cannot hang the app
-- **Multi-cursor editing**: `Ctrl+Click` to add cursors, `Alt+Shift+Arrow` to add the cursors above/below (with shrink support), `Alt+Shift+Period` to select next occurrence
+- **Multi-cursor editing**: `Alt+Shift+Arrow` to add the cursors above/below (with shrink support), `Alt+Shift+Period` to select next occurrence
 - **Undo/Redo** with persistent history (survives application restart)
 - **Auto-indent**: pressing Enter inherits the leading whitespace from the current line
 - **Bracket matching**: highlights matching `()`, `[]`, `{}` pairs when the cursor is adjacent to a bracket
@@ -51,6 +51,7 @@ simple, stable, and fast as possible.
 - **Context menu**: right-click for clipboard actions, selection operations, case conversion, and line operations scoped to selection or entire document
 - **Syntax highlighting** (via syntect) with a per-theme color scheme; see the `syntax_theme` setting below
 - **Go to Line** dialog (`Ctrl+G`)
+- **Clickable links** (off by default; turn on in Settings → Editor): `http://` and `https://` links are underlined in the theme's link color, and `Ctrl+Click` (`Cmd+Click` on macOS) opens one in the system's default app for it. A plain click still places the caret
 
 ### Tab Management
 - **Pin tabs**: right-click → "Pin Tab" to anchor important tabs to the left of the bar (marked with a pin icon). Pinned tabs are skipped by bulk close operations
@@ -169,6 +170,7 @@ simple, stable, and fast as possible.
 | Ctrl+Shift+U | Cycle case of selection (UPPER / lower / Title) |
 | Tab       | Increase indent        |
 | Shift+Tab | Decrease indent        |
+| Ctrl+Click | Open the underlined link under the pointer (Settings → Editor → Clickable links) |
 
 ### Navigation & Search
 
@@ -187,7 +189,6 @@ simple, stable, and fast as possible.
 
 | Shortcut         | Action                       |
 |------------------|------------------------------|
-| Ctrl+Click       | Add cursor at click position |
 | Alt+Shift+Up     | Add cursor above             |
 | Alt+Shift+Down   | Add cursor below             |
 | Alt+Shift+Period | Select next occurrence       |
@@ -263,6 +264,7 @@ The config file is created automatically on the first launch with default values
 |---------------------------|--------|-------------------------------|-----------------------------------------------------------------------------------------------------------------------|
 | `auto_save_enabled`       | bool   | `false`                       | Enable periodic auto-save for file-backed documents.                                                                  |
 | `auto_save_interval_secs` | int    | `30`                          | Seconds between auto-saves (minimum 5).                                                                               |
+| `clickable_links`         | bool   | `false`                       | Underline `http://` and `https://` links in the editor and open one with Ctrl+Click, Cmd+Click on macOS (Settings → Editor). |
 | `current_theme`           | string | `"System"`                    | Active theme name. `"System"` follows the OS dark/light preference (resolving to Aurora Dark/Light). Can be any built-in or custom theme name. |
 | `current_zoom_level`      | float  | `1.0`                         | Current zoom multiplier (0.5 to `max_zoom_level`).                                                                    |
 | `default_extension`       | string | `""`                          | Default file extension for new untitled tabs (e.g. `"txt"`, `"md"`). Empty means none.                                |
@@ -435,7 +437,7 @@ platform too; see [Configuration](#configuration).
 
 Keyboard shortcuts: on macOS, Cmd works in place of Ctrl in every key combination the
 [shortcut tables](#keyboard-shortcuts) list, except where macOS takes the combination first. Cmd+Tab
-switches apps, so use Ctrl+Tab for the next tab.
+switches apps, so use Ctrl+Tab for the next tab. On macOS a link opens with Cmd+Click.
 
 Quitting: when rust-pad closes without asking, the changes the next start can't bring back, such as
 unsaved edits to a file you opened, are lost, and Help → Problems names up to five of the affected tabs. Logging off or shutting down doesn't ask on any platform.

@@ -224,6 +224,15 @@ impl App {
         ui.checkbox(&mut self.word_wrap, "Word wrap");
         ui.checkbox(&mut self.show_special_chars, "Show special characters");
         ui.checkbox(&mut self.show_line_numbers, "Show line numbers");
+        ui.checkbox(&mut self.clickable_links, "Clickable links");
+        ui.label(
+            egui::RichText::new(
+                "Underlines http:// and https:// links. Ctrl+Click one to open it \
+                 (Cmd+Click on macOS).",
+            )
+            .small()
+            .color(egui::Color32::GRAY),
+        );
 
         ui.add_space(8.0);
         ui.separator();

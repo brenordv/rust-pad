@@ -17,6 +17,7 @@ mod file_dialog_state;
 mod file_ops;
 mod find_results;
 mod instance_requests;
+mod links;
 mod live_monitor;
 mod menu_bar;
 mod pass_trace;
@@ -178,6 +179,11 @@ pub struct App {
     pub word_wrap: bool,
     pub show_special_chars: bool,
     pub show_line_numbers: bool,
+    /// Whether editor links are underlined and open on Ctrl+Click (Cmd+Click
+    /// on macOS). Persisted in `AppConfig::clickable_links`.
+    pub clickable_links: bool,
+    /// Hands a Ctrl+Clicked editor link to the program that opens it.
+    link_launcher: links::LinkLauncher,
     pub show_breadcrumb: bool,
     breadcrumb_cache: breadcrumb::BreadcrumbCache,
     pub restore_open_files: bool,
@@ -624,6 +630,8 @@ impl App {
             word_wrap: app_config.word_wrap,
             show_special_chars: app_config.show_special_chars,
             show_line_numbers: app_config.show_line_numbers,
+            clickable_links: app_config.clickable_links,
+            link_launcher: links::launch_with_default_app,
             show_breadcrumb: app_config.show_breadcrumb,
             breadcrumb_cache: breadcrumb::BreadcrumbCache::default(),
             restore_open_files: app_config.restore_open_files,
@@ -2148,6 +2156,8 @@ mod tests {
             word_wrap: false,
             show_special_chars: false,
             show_line_numbers: true,
+            clickable_links: false,
+            link_launcher: |_| Ok(()),
             show_breadcrumb: true,
             breadcrumb_cache: breadcrumb::BreadcrumbCache::default(),
             restore_open_files: true,

@@ -17,6 +17,37 @@ pub(crate) fn publish_request(inbox: &Path, id: Uuid, body: &[u8]) {
     std::fs::rename(&temp, inbox.join(format!("{id}.req"))).unwrap();
 }
 
+/// Maps the named UI weight families onto egui's default proportional list,
+/// so chrome and tab painters lay out text in a bare test context.
+pub(crate) fn register_ui_font_aliases(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let proportional = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for name in [
+        crate::app::FONT_FAMILY_MEDIUM,
+        crate::app::FONT_FAMILY_SEMIBOLD,
+    ] {
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(name.into()), proportional.clone());
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// Returns the platform's command modifier held alone: Ctrl on Windows and
+/// Linux, Cmd on macOS, with `command` set as egui-winit sets it.
+pub(crate) fn command_modifiers() -> egui::Modifiers {
+    egui::Modifiers {
+        ctrl: !cfg!(target_os = "macos"),
+        mac_cmd: cfg!(target_os = "macos"),
+        command: true,
+        ..egui::Modifiers::NONE
+    }
+}
+
 /// Returns a press of `key` with no modifiers.
 pub(crate) fn key_press(key: egui::Key) -> egui::Event {
     egui::Event::Key {

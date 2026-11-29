@@ -338,6 +338,7 @@ impl App {
                 self.show_pane_tab_bar(ui, pane);
 
                 let response;
+                let activated_link;
                 #[cfg(test)]
                 let vscroll_track;
                 {
@@ -350,12 +351,14 @@ impl App {
                     editor.word_wrap = self.word_wrap;
                     editor.show_special_chars = self.show_special_chars;
                     editor.show_line_numbers = self.show_line_numbers;
+                    editor.clickable_links = self.clickable_links;
                     editor.dialog_open = dialog_open;
                     editor.modal_dialog_open = modal_dialog_open;
                     editor.auto_focus = focused && !sidebar_kbd_active;
                     editor.max_zoom_level = self.theme_ctrl.max_zoom_level;
                     editor.bookmarks = Some(&self.bookmarks);
                     response = editor.show(ui);
+                    activated_link = editor.activated_link.take();
                     #[cfg(test)]
                     {
                         vscroll_track = editor.test_vscroll_track;
@@ -365,6 +368,9 @@ impl App {
                 {
                     self.test_pane_probe
                         .push((pane, pane_rect, response.rect, vscroll_track));
+                }
+                if let Some(url) = activated_link {
+                    self.open_editor_link(&url);
                 }
                 self.editor_kbd_focus |= response.has_focus();
                 self.reclaim_kbd_on_editor_click(&response);

@@ -19,6 +19,7 @@ impl App {
             word_wrap: self.word_wrap,
             show_special_chars: self.show_special_chars,
             show_line_numbers: self.show_line_numbers,
+            clickable_links: self.clickable_links,
             show_breadcrumb: self.show_breadcrumb,
             restore_open_files: self.restore_open_files,
             show_full_path_in_title: self.show_full_path_in_title,
