@@ -149,8 +149,9 @@ impl<'a> EditorWidget<'a> {
     /// on a link.
     ///
     /// On a full wrapped row the caret column at the row's end is also the
-    /// next row's first char, so a click there looks up the row's last char
-    /// instead: a link that starts on the next row isn't opened from this one.
+    /// next row's first char, so a click there returns the link that holds
+    /// the row's last char: neither a link that starts on the next row nor
+    /// one that ends just before that char opens from there.
     fn link_under_pointer(
         &self,
         pos: Pos2,
@@ -170,7 +171,6 @@ impl<'a> EditorWidget<'a> {
             // below the text, where there is no link.
             Err(_) => return None,
         };
-        let mut col = click.col;
         if let Some(wm) = wrap_map {
             let (_, wrap_row) = wm.visual_to_logical(visual_line);
             let row_start = wrap_row * wm.chars_per_visual_line;
@@ -184,10 +184,14 @@ impl<'a> EditorWidget<'a> {
                 return None;
             }
             if row_len == wm.chars_per_visual_line && row_col == row_len {
-                col = click.col.saturating_sub(1);
+                let row_last_char = click.col.saturating_sub(1);
+                return find_links(&line)
+                    .into_iter()
+                    .find(|range| range.contains(&row_last_char))
+                    .map(|range| line.chars().skip(range.start).take(range.len()).collect());
             }
         }
-        link_at(&line, col).map(str::to_owned)
+        link_at(&line, click.col).map(str::to_owned)
     }
 }
 
@@ -538,6 +542,28 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_click_on_the_right_half_of_a_full_rows_last_char_just_past_a_link_finds_nothing() {
+        let row_chars = Harness::new("", true, true, 300.0).chars_per_row();
+        let text = format!("{} https://a.org. more", "a".repeat(row_chars - 15));
+        let mut harness = Harness::new(&text, true, true, 300.0);
+        assert_eq!(find_links(&text), vec![row_chars - 14..row_chars - 1]);
+        let cw = harness.char_width();
+        let row_y = harness.point(0, 0).y;
+        let on_the_dot = Pos2::new(harness.text_left() + (row_chars as f32 - 0.25) * cw, row_y);
+        let on_the_g = Pos2::new(harness.text_left() + (row_chars as f32 - 1.25) * cw, row_y);
+        let caret_col = ((on_the_dot.x - harness.text_left()) / cw).round() as usize;
+        assert_eq!(caret_col, row_chars);
+
+        let link_on_the_dot = harness.click(on_the_dot, command_modifiers());
+        let caret_after_the_dot = harness.doc.cursor.position;
+        let link_on_the_g = harness.click(on_the_g, command_modifiers());
+
+        assert_eq!(link_on_the_dot, None);
+        assert_eq!(caret_after_the_dot, Position::new(0, row_chars));
+        assert_eq!(link_on_the_g.as_deref(), Some("https://a.org"));
+    }
+
+    #[test]
     fn ctrl_click_past_the_end_of_a_full_row_with_a_badge_ignores_a_link_on_the_next_row() {
         const ROW_CHARS: usize = 30;
         let cw = Harness::new("", true, true, 300.0).char_width();
@@ -566,10 +592,12 @@ mod tests {
         harness.modal_dialog_open = true;
 
         let while_modal = harness.click(pos, command_modifiers());
+        let caret_while_modal = harness.doc.cursor.position;
         harness.modal_dialog_open = false;
         let after_modal = harness.click(pos, command_modifiers());
 
         assert_eq!(while_modal, None);
+        assert_eq!(caret_while_modal, Position::new(0, 10));
         assert_eq!(after_modal.as_deref(), Some(URL));
     }
 

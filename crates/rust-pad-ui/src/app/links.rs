@@ -314,6 +314,48 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_whose_text_names_an_existing_file_is_not_opened_on_unix() {
+        use std::path::Path;
+
+        use tempfile::Builder;
+
+        crate::problem_log::init_for_tests();
+        let baseline = crate::problem_log::snapshot_record_count();
+        clear_launched();
+        let https_dir = Builder::new()
+            .prefix("https:")
+            .rand_bytes(0)
+            .tempdir_in(".")
+            .expect("create ./https: (delete a https: folder left behind by a killed test run)");
+        let x_dir = https_dir.path().join("x");
+        std::fs::create_dir(&x_dir).unwrap();
+        std::fs::write(x_dir.join("target.txt"), b"x").unwrap();
+        let existing = "https://x/target.txt";
+        let missing = "https://x/missing.txt";
+        assert!(Path::new(existing).exists(), "{existing} names the file");
+        assert!(!Path::new(missing).exists(), "{missing} names no file");
+        let app = link_test_app();
+
+        app.open_editor_link(existing);
+        let launched_for_existing = launched();
+        app.open_editor_link(missing);
+
+        assert!(
+            launched_for_existing.is_empty(),
+            "{launched_for_existing:?}"
+        );
+        assert_eq!(launched(), vec![missing.to_string()]);
+        assert!(
+            problem_since(baseline, "its text also names a file or folder").is_some(),
+            "a Problems entry for the refused link"
+        );
+        https_dir
+            .close()
+            .expect("remove the https: folder this test created");
+    }
+
     #[test]
     fn a_link_the_url_parser_rejects_is_not_opened() {
         crate::problem_log::init_for_tests();
