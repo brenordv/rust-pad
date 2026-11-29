@@ -26,6 +26,9 @@
 - **Replace and Replace All can be undone.** Each Replace, and each tab's part of a Replace All, is one Ctrl+Z step
   that brings back the text from before it. Before, Replace recorded no undo step, so Ctrl+Z after one changed text
   at positions the Replace had moved.
+- **Shift+Tab with no selection can be undone.** Removing the indent from the caret's line is now one Ctrl+Z step
+  and counts as an edit. Before, it recorded no undo step, so a later Ctrl+Z could change the wrong text, and a
+  Replace right after it could use match positions from before the indent was removed.
 
 ## [3.2.4]
 

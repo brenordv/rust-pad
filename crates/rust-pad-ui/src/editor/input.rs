@@ -277,7 +277,8 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Removes one level of indentation from the current line.
+    /// Removes one level of indentation from the current line, as one undo
+    /// step.
     fn dedent_line(&mut self) {
         let line_idx = self.doc.cursor.position.line;
         let style = self.doc.indent_style;
@@ -285,6 +286,7 @@ impl<'a> EditorWidget<'a> {
             rust_pad_core::line_ops::leading_indent_removable(&self.doc.buffer, line_idx, &style);
         if removed > 0 {
             let line_start = self.doc.buffer.line_to_char(line_idx).unwrap_or(0);
+            let snapshot = self.doc.snapshot_for_undo();
             if self
                 .doc
                 .buffer
@@ -292,7 +294,7 @@ impl<'a> EditorWidget<'a> {
                 .is_ok()
             {
                 self.doc.cursor.position.col = self.doc.cursor.position.col.saturating_sub(removed);
-                self.doc.modified = true;
+                self.doc.record_undo_from_snapshot(snapshot);
             }
         }
     }

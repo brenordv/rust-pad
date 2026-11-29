@@ -62,8 +62,8 @@ fn navigate_to_match(doc: &mut Document, mat: &SearchMatch) {
     doc.scroll_to_cursor = true;
 }
 
-/// Identifies `doc`'s current text, so the engine re-searches only when the
-/// document or its content version changed since the last search.
+/// Returns `doc`'s id and content version, which together name its current
+/// text.
 fn doc_revision(doc: &Document) -> DocRevision {
     DocRevision {
         id: doc.id,
@@ -71,8 +71,8 @@ fn doc_revision(doc: &Document) -> DocRevision {
     }
 }
 
-/// Returns the char index a backward search or a Replace starts from: the
-/// start of the primary selection, or the caret when nothing is selected.
+/// Returns the char index of the primary selection's start, or of the caret
+/// when nothing is selected (0 when the position is outside the text).
 fn selection_start_char(doc: &Document) -> usize {
     let pos = doc
         .cursor
@@ -83,10 +83,11 @@ fn selection_start_char(doc: &Document) -> usize {
 }
 
 /// Replaces every match `engine` holds in `doc` as one undo step and returns
-/// how many it replaced. The primary caret is clamped to the new text first,
-/// so the step never records a column past the end of a shortened line.
-/// Records nothing when there is no match, or when the text comes out
-/// unchanged.
+/// how many it replaced. Before the step is recorded, the primary caret is
+/// clamped to the new text and its selection is cleared, so the primary
+/// cursor's recorded position is never past the end of a shortened line.
+/// Secondary cursors keep their positions. Records nothing when there is no
+/// match, or when the text comes out unchanged.
 fn replace_all_as_one_step(
     doc: &mut Document,
     engine: &mut SearchEngine,
@@ -101,6 +102,7 @@ fn replace_all_as_one_step(
         .replace_all(&mut doc.buffer, replacement, options)
         .context("failed to replace the matches")?;
     doc.cursor.move_to(doc.cursor.position, &doc.buffer);
+    doc.cursor.clear_selection();
     doc.record_undo_from_snapshot(snapshot);
     Ok(count)
 }
@@ -519,7 +521,7 @@ impl App {
                         self.find_replace.status = format!("Replaced {count} occurrences");
                     }
                     Err(e) => {
-                        self.find_replace.status = format!("Error: {e}");
+                        self.find_replace.status = format!("Error: {e:#}");
                     }
                 }
             }
@@ -663,7 +665,7 @@ impl App {
                         Ok(count) => total_replaced += count,
                         Err(e) => {
                             had_error = true;
-                            error_msg = format!("Error: {e}");
+                            error_msg = format!("Error: {e:#}");
                         }
                     }
                 }
@@ -1394,5 +1396,83 @@ mod tests {
         assert_eq!(text_of(&app, 0), before);
         assert_eq!(doc.cursor.position, Position::new(199, 3));
         assert!(doc.scroll_to_cursor);
+        assert!(!doc.modified);
+        assert!(!doc.history.can_undo());
+    }
+
+    #[test]
+    fn replace_all_after_find_next_leaves_no_selection() {
+        let mut app = replace_app("foo bar foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        let doc = app.tabs.active_doc();
+        assert_eq!(text_of(&app, 0), "X bar X");
+        assert_eq!(doc.cursor.selection_anchor, None);
+    }
+
+    fn press_shift_tab(doc: &mut Document) {
+        let ctx = egui::Context::default();
+        let theme = crate::editor::EditorTheme::default();
+        let shift_tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        for events in [vec![], vec![], vec![shift_tab]] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            crate::test_support::run_headless(&ctx, raw, |ui| {
+                let _ = crate::editor::EditorWidget::new(doc, &theme, None).show(ui);
+            });
+        }
+    }
+
+    fn indented_replace_app(text: &str) -> App {
+        let mut app = super::super::tests::test_app();
+        let doc = app.tabs.active_doc_mut();
+        doc.indent_style = rust_pad_core::indent::IndentStyle::Spaces(2);
+        doc.insert_text(text);
+        set_query(&mut app, "foo");
+        app.find_replace.replace_text = "X".to_string();
+        app
+    }
+
+    #[test]
+    fn replace_all_after_shift_tab_replaces_the_current_matches() {
+        let mut app = indented_replace_app("  foo bar foo");
+        app.handle_search_action(FindReplaceAction::Search);
+        press_shift_tab(app.tabs.active_doc_mut());
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_eq!(text_of(&app, 0), "X bar X");
+    }
+
+    #[test]
+    fn undo_after_replace_then_shift_tab_restores_each_step() {
+        let mut app = indented_replace_app("  foo bar");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+        app.handle_search_action(FindReplaceAction::Replace);
+        press_shift_tab(app.tabs.active_doc_mut());
+
+        app.tabs.active_doc_mut().undo();
+        let after_first_undo = text_of(&app, 0);
+        app.tabs.active_doc_mut().undo();
+
+        assert_eq!(after_first_undo, "  X bar");
+        assert_eq!(text_of(&app, 0), "  foo bar");
     }
 }
