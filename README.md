@@ -39,7 +39,7 @@ simple, stable, and fast as possible.
 ## Features
 
 ### Editing
-- **Multi-tab interface** with session restore (reopen files from the last session, each back at the scroll position and cursor where you left it) and horizontal tab scrolling when tabs overflow; closing the window asks before dropping unsaved changes the next start wouldn't bring back, but quitting from the macOS app menu (Cmd+Q) or the Dock, logging off or shutting down doesn't
+- **Multi-tab interface** with session restore (reopen files from the last session, each back at the scroll position and cursor where you left it) and horizontal tab scrolling when tabs overflow; closing the window asks before dropping unsaved changes the next start wouldn't bring back (some ways of quitting don't ask; see [Platform differences](#platform-differences))
 - **Find/Replace** with regex support and search across the current tab, all open tabs, or a folder on disk. It opens as a separate, draggable window that you can move anywhere, including outside the main window (on platforms without multi-window support it falls back to an in-app dialog). Non-modal, so editing stays enabled; it auto-focuses the find field on open, pre-fills it with the current single-line selection, scrolls the viewport to the active match, and offers a session search-history dropdown. Enter or `F3` jumps to the next match and `Shift+F3` to the previous, so you can cycle through occurrences from the keyboard
 - **Find All results panel**: the **Find All** button lists every match in a panel above the status bar. The Scope selector chooses the current tab, all open tabs, or a folder; in the Folder scope a **Choose Folder...** button picks the folder to search. Each result shows `location:line  text`; double-click a result to jump to it, opening the file first for folder matches. When a folder search hits a limit, the panel reports how many results were truncated and how many files were skipped
 - **Search in Folder**: search the contents of every text file under a folder without opening them. Right-click a folder (or the workspace root) in the sidebar, or a file tab, and choose "Search in Folder..."; or select the Folder scope in Find/Replace. The search runs off the UI thread, skips binary and oversized files and VCS metadata (`.git`, `.hg`, `.svn`), stays within the chosen folder (symlinks and junctions pointing outside it are not followed), and is bounded so a huge tree cannot hang the app
@@ -129,7 +129,7 @@ simple, stable, and fast as possible.
 - **Zoom**: in (`Ctrl++`), out (`Ctrl+-`), reset (`Ctrl+0`): range 50% to 1500%
 
 ### Platform & CLI
-- **Cross-platform**: Windows, macOS, Linux
+- **Cross-platform**: Windows, macOS, Linux; where they behave differently is listed under [Platform differences](#platform-differences)
 - **Bundled fonts**: IBM Plex Sans (UI) and JetBrains Mono (editor) are compiled in, so the app looks the same on every platform; DejaVu Sans Mono is bundled for PDF export. All licenses in `THIRD_PARTY_LICENSES.md` and under Help → About → Third-Party Notices
 - **CLI support**: open files from the command line, `--new-file` flag to create a tab with given text
 - **Portable mode** (`--portable` flag): store all config and data next to the executable for USB/portable installs
@@ -282,7 +282,7 @@ The config file is created automatically on the first launch with default values
 | `session_content_max_kb`  | int    | `10240`                       | Maximum KB of unsaved content to persist per tab (0 = unlimited). Tabs exceeding this are restored empty.             |
 | `show_breadcrumb`         | bool   | `true`                        | Show the breadcrumb strip above the editor (View → Show Breadcrumb).                                                  |
 | `show_full_path_in_title` | bool   | `true`                        | Show the full file path in the window title bar.                                                                      |
-| `show_hidden_files`       | bool   | `false`                       | Show hidden files/folders (names starting with `.`) in the workspace tree.                                           |
+| `show_hidden_files`       | bool   | `false`                       | Show hidden files/folders (names starting with `.`, and on Windows files with the Hidden attribute) in the workspace tree. |
 | `show_line_numbers`       | bool   | `true`                        | Display the line number gutter.                                                                                       |
 | `show_special_chars`      | bool   | `false`                       | Show whitespace and line-ending markers.                                                                              |
 | `single_instance`         | bool   | `false`                       | Hand files and `--new-file` text from new launches to the running window (Settings → General). Ignored in portable mode. |
@@ -404,9 +404,8 @@ through a small inbox in the data folder, and only the standard folder is known 
 With `--portable` the setting has no effect and every launch opens its own window.
 
 Limits:
-- macOS: "Open With" from Finder into a running window isn't handled; launching from a terminal works.
-- Windows may not let rust-pad take focus, in which case the window flashes in the taskbar instead.
-  Wayland never moves focus.
+- Whether "Open with" reaches the running window, and whether the window comes forward, depends on the
+  platform; see [Platform differences](#platform-differences).
 - If the running window closes or crashes just after it took a launch, that launch's files aren't
   opened. How many were lost shows up in Help → Problems: right away for a window that closed, and in the
   next window that opens new launches after a crash.
@@ -415,6 +414,42 @@ Limits:
 
 A second window, for example one opened while the setting was off, can't keep its unsaved tabs for the
 next start, because the first window holds the session data. When it closes, it asks about each of them.
+
+## Platform differences
+
+rust-pad works the same on Windows, macOS and Linux except where this table says otherwise. Most of
+these come from the operating system rather than from rust-pad. Config and data folders differ by
+platform too; see [Configuration](#configuration).
+
+|                                       | Windows                                        | macOS                                                              | Linux                                       |
+|---------------------------------------|------------------------------------------------|--------------------------------------------------------------------|---------------------------------------------|
+| Keyboard shortcuts                    | Ctrl, as listed                                | Ctrl or Cmd                                                        | Ctrl, as listed                             |
+| Quitting with unsaved changes         | Closing the window asks                        | Closing the window asks; quitting from the app menu (Cmd+Q) or the Dock doesn't | Closing the window asks          |
+| Single instance: "Open with"          | Opens in the running window                    | Finder's "Open With" doesn't reach the running window              | Opens in the running window                 |
+| Single instance: window comes forward | Yes, unless Windows refuses focus; then the taskbar button flashes | Yes                                            | Yes, except under Wayland                   |
+| Folder watch limit                    | None                                           | Hundreds of separate folders                                       | Set by `fs.inotify.max_user_watches`        |
+| Hidden files in the sidebar           | Names starting with `.`, and files with the Hidden attribute | Names starting with `.`                              | Names starting with `.`                     |
+| "Saved:" time in the status bar       | Follows the Windows time format                | 12-hour unless `AppleICUForce24HourTime` is 1                      | 12-hour for `en_US` locales, 24-hour for any other |
+| "System" line ending for new tabs     | CRLF                                           | LF                                                                 | LF                                          |
+| Data folder and file permissions      | Not changed by rust-pad                        | Owner only: folders 0700, config and database files 0600           | Owner only, as on macOS                     |
+
+Keyboard shortcuts: on macOS, Cmd works in place of Ctrl in every key combination the
+[shortcut tables](#keyboard-shortcuts) list, except where macOS takes the combination first. Cmd+Tab
+switches apps, so use Ctrl+Tab for the next tab.
+
+Quitting: when rust-pad closes without asking, the changes the next start can't bring back, such as
+unsaved edits to a file you opened, are lost, and Help → Problems names up to five of the affected tabs. Logging off or shutting down doesn't ask on any platform.
+
+Single instance: launching rust-pad from a terminal hands its files to the running window on every
+platform, macOS included.
+
+Folder watch limit: when a workspace folder can't be watched, Help → Problems names it, and the sidebar
+won't show changes made in it until you use Reload from disk on the folder. On Linux, raise
+`fs.inotify.max_user_watches`. On macOS the limit is the open-file limit divided by 12, and a folder
+inside another watched folder on the same disk doesn't count separately; rust-pad raises the open-file
+limit at startup.
+
+"Saved:" time: on Linux the locale is read from `LC_TIME`, then `LC_ALL`, then `LANG`.
 
 ## File Size Limits
 
