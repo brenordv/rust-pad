@@ -59,6 +59,7 @@ use rust_pad_core::history::{HistoryConfig, PersistenceLayer};
 use crate::dialogs::{FindReplaceDialog, GoToLineDialog};
 use crate::editor::EditorWidget;
 use crate::tabs::TabManager;
+use close_guard::ExitRecheck;
 use file_ops::CloseScope;
 
 /// How often to flush undo history to disk (in seconds).
@@ -280,10 +281,6 @@ pub struct App {
     editor_kbd_focus: bool,
     /// Tab count on the previous frame, used to detect tab open/close.
     prev_tab_count: usize,
-    /// Set once the user chose to close the window although its unsaved
-    /// tabs can't be kept. Never cleared: nothing sends `CancelClose` after
-    /// it is set.
-    close_confirmed: bool,
     /// Active tab drag-and-drop state (`None` when no drag is in progress).
     pub(crate) tab_drag: Option<tab_bar::TabDragState>,
     /// Per-pane tab scroll offsets (left/right pane).
@@ -378,9 +375,9 @@ pub(crate) enum DialogState {
     ConfirmClose { idx: usize, scope: CloseScope },
     /// The user requested a reload-from-disk on a modified document.
     ConfirmReload,
-    /// The window is closing with unsaved tabs that this window can't keep
-    /// for the next launch.
-    ConfirmCloseUnpersisted,
+    /// An exit walk answered every tab at risk while a save was in flight; nothing is shown.
+    /// The window closes when the save ends or on another close request; Escape cancels.
+    ExitWaitingForIo,
     /// A file exceeded the size limit; ask the user whether to open it anyway.
     ConfirmLargeFile {
         path: std::path::PathBuf,
@@ -686,7 +683,6 @@ impl App {
             prev_active_tab: 0,
             editor_kbd_focus: false,
             prev_tab_count: 0,
-            close_confirmed: false,
             tab_drag: None,
             pane_tab_scroll_offset: [0.0; 2],
             pane_tabs_overflow: [false; 2],
@@ -899,7 +895,6 @@ impl App {
         let mut entries = Vec::with_capacity(tabs.documents.len());
         let mut content = Vec::new();
         let mut over_limit = Vec::new();
-        let limit_bytes = max_kb * 1024;
 
         for doc in &mut tabs.documents {
             let tab_color = doc.tab_color.map(|c| c.as_serde_str().to_string());
@@ -921,7 +916,7 @@ impl App {
                 }
             };
             let text = doc.buffer.to_string();
-            if max_kb > 0 && text.len() > limit_bytes {
+            if close_guard::session_omits_content(text.len(), max_kb) {
                 over_limit.push(OverLimitTab {
                     session_id: sid.clone(),
                     kb: text.len() / 1024,
@@ -1295,7 +1290,6 @@ impl App {
     /// Shows all dialog windows.
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_confirm_close_dialog(ctx);
-        self.show_confirm_close_unpersisted(ctx);
         self.show_confirm_reload_dialog(ctx);
         self.show_confirm_large_file_dialog(ctx);
         self.show_confirm_large_copy_dialog(ctx);
@@ -1335,20 +1329,29 @@ impl App {
 
     /// Shows the confirm-close dialog when a tab has unsaved changes.
     fn show_confirm_close_dialog(&mut self, ctx: &egui::Context) {
+        let moved = match self.recheck_exit_prompt() {
+            ExitRecheck::Unchanged => false,
+            ExitRecheck::Moved => true,
+            ExitRecheck::Finished => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        };
         let DialogState::ConfirmClose { idx, scope } = self.dialog_state else {
             return;
         };
 
         let mut open = true;
-        let title = if idx < self.tabs.tab_count() {
-            self.tabs.documents[idx].title.clone()
-        } else {
-            "Document".to_string()
+        let (title, doc_id) = match self.tabs.documents.get(idx) {
+            Some(doc) => (doc.title.clone(), Some(doc.id)),
+            None => ("Document".to_string(), None),
         };
 
         let chrome = self.theme_ctrl.chrome.clone();
         let mut chosen = None;
+        // One window per document: a click aimed at another tab's prompt can't land on this one.
         egui::Window::new("Unsaved Changes")
+            .id(egui::Id::new(("unsaved_changes", doc_id)))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1365,27 +1368,22 @@ impl App {
                 );
             });
 
-        match chosen {
+        let close_window = match self.settle_moved_prompt(moved, chosen) {
             Some(0) => self.confirm_close_save(idx, scope),
             Some(1) => self.confirm_close_discard(idx, scope),
-            Some(2) => self.dialog_state = DialogState::None,
-            _ => {}
+            Some(2) => {
+                self.dialog_state = DialogState::None;
+                false
+            }
+            _ => false,
+        };
+        if close_window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         if !open {
             self.dialog_state = DialogState::None;
         }
-    }
-
-    /// Handles the "Discard" choice of the confirm-close dialog. `scope` is
-    /// the answered prompt's scope.
-    fn confirm_close_discard(&mut self, idx: usize, scope: CloseScope) {
-        if idx < self.tabs.tab_count() {
-            self.cleanup_session_for_tab(idx);
-            self.tabs.close_tab(idx);
-        }
-        self.dialog_state = DialogState::None;
-        self.continue_close(scope);
     }
 
     /// Shows the confirm-reload dialog when the user wants to reload a modified document.
@@ -1926,7 +1924,7 @@ impl eframe::App for App {
         // Drag-and-drop hover overlay (painted on top of everything)
         self.paint_drop_overlay(&ctx);
 
-        self.handle_io_responses();
+        self.handle_io_and_finish_exit(&ctx);
         self.handle_print_responses();
 
         // Live file monitoring: check for external changes every second.
@@ -1995,6 +1993,7 @@ impl eframe::App for App {
         // atomic snapshot, flagged as a clean shutdown. Shares the exact path
         // used by the periodic autosave and post-restore snapshot.
         self.run_session_snapshot(true);
+        self.report_exit_without_prompt();
 
         let config = self.current_config();
         if self.config_save_blocked {
@@ -2254,7 +2253,6 @@ mod tests {
             prev_active_tab: 0,
             editor_kbd_focus: false,
             prev_tab_count: 0,
-            close_confirmed: false,
             tab_drag: None,
             pane_tab_scroll_offset: [0.0; 2],
             pane_tabs_overflow: [false; 2],

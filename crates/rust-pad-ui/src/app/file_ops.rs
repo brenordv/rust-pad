@@ -21,6 +21,10 @@ pub(crate) enum CloseScope {
     /// A Close All step; Save & Close or Discard prompts for the next
     /// modified, unpinned tab.
     All,
+    /// Asked while the window closes, for a tab whose changes the next start
+    /// won't bring back. A save keeps the tab open; the window closes once no
+    /// such tab is left and no save is in flight.
+    Exit,
 }
 
 impl App {
@@ -147,23 +151,31 @@ impl App {
 
     /// Handles the Save & Close choice of the Unsaved Changes prompt.
     ///
-    /// A file-backed tab is saved and closed; when the save fails it stays
-    /// open with its changes, the failure is recorded in Help > Problems, and
-    /// a Close All in progress ends. An untitled tab is sent to the Save As
-    /// flow and kept open. `scope` is the answered prompt's scope.
-    pub(crate) fn confirm_close_save(&mut self, idx: usize, scope: CloseScope) {
+    /// A file-backed tab is saved and closed, or kept open in the `Exit`
+    /// scope; when the save fails it stays open with its changes, the failure
+    /// is recorded in Help > Problems, and a Close All or exit walk in
+    /// progress ends. An untitled tab is sent to the Save As flow and kept
+    /// open, which also ends a walk. `scope` is the answered prompt's scope.
+    ///
+    /// Returns what [`continue_close`](App::continue_close) returns: `true`
+    /// when the window may close now.
+    pub(crate) fn confirm_close_save(&mut self, idx: usize, scope: CloseScope) -> bool {
         if idx >= self.tabs.tab_count() {
             self.dialog_state = DialogState::None;
-            self.continue_close(scope);
-            return;
+            return self.continue_close(scope);
         }
         if self.tabs.documents[idx].file_path.is_some() {
             match self.tabs.documents[idx].save() {
                 Ok(()) => {
-                    self.cleanup_session_for_tab(idx);
-                    self.tabs.close_tab(idx);
+                    match scope {
+                        CloseScope::Tab | CloseScope::All => {
+                            self.cleanup_session_for_tab(idx);
+                            self.tabs.close_tab(idx);
+                        }
+                        CloseScope::Exit => {}
+                    }
                     self.dialog_state = DialogState::None;
-                    self.continue_close(scope);
+                    self.continue_close(scope)
                 }
                 Err(e) => {
                     let title = self.tabs.documents[idx].title.as_str();
@@ -176,18 +188,36 @@ impl App {
                     let stopped = match scope {
                         CloseScope::Tab => "",
                         CloseScope::All => ". Close All stopped at this tab.",
+                        CloseScope::Exit => ". The window stays open.",
                     };
                     crate::problem_log::log_problem(&format!(
                         "Save & Close couldn't save '{title}', so the tab stays open with its changes: {e:#}{stopped}"
                     ));
                     self.dialog_state = DialogState::None;
+                    false
                 }
             }
         } else {
             self.tabs.switch_to(idx);
             self.dialog_state = DialogState::None;
             self.save_as_dialog();
+            false
         }
+    }
+
+    /// Handles the Discard choice of the Unsaved Changes prompt: closes the
+    /// tab without saving, then continues `scope`, the answered prompt's
+    /// scope.
+    ///
+    /// Returns what [`continue_close`](App::continue_close) returns: `true`
+    /// when the window may close now.
+    pub(crate) fn confirm_close_discard(&mut self, idx: usize, scope: CloseScope) -> bool {
+        if idx < self.tabs.tab_count() {
+            self.cleanup_session_for_tab(idx);
+            self.tabs.close_tab(idx);
+        }
+        self.dialog_state = DialogState::None;
+        self.continue_close(scope)
     }
 
     /// Requests a reload of the active document from disk.
@@ -319,11 +349,16 @@ impl App {
     }
 
     /// Prompts for the next tab the resolved prompt's scope continues to: for
-    /// `All`, the next modified, unpinned tab. Leaves the prompt as it is when
-    /// there is none.
-    pub(crate) fn continue_close(&mut self, scope: CloseScope) {
+    /// `All`, the next modified, unpinned tab; for `Exit`, the first tab whose
+    /// changes the next start won't bring back. With no such tab, `All` leaves
+    /// the prompt as it is, and `Exit` closes the prompt, or waits in
+    /// `ExitWaitingForIo` while a save is in flight.
+    ///
+    /// Returns `true` when an exit walk has no tab left to ask about and no
+    /// save in flight, so the window may close now.
+    pub(crate) fn continue_close(&mut self, scope: CloseScope) -> bool {
         match scope {
-            CloseScope::Tab => {}
+            CloseScope::Tab => false,
             CloseScope::All => {
                 if let Some(idx) = self
                     .tabs
@@ -337,6 +372,21 @@ impl App {
                         scope: CloseScope::All,
                     };
                     self.confirm_focus = super::CONFIRM_CLOSE_CHOICES.len() - 1;
+                }
+                false
+            }
+            CloseScope::Exit => {
+                if let Some(&idx) = self.tabs_at_risk(self.untitled_kept_now()).first() {
+                    self.prompt_exit_for(idx);
+                    false
+                } else if self.save_in_flight() {
+                    self.dialog_state = DialogState::ExitWaitingForIo;
+                    tracing::debug!("Exit waiting for a save to finish");
+                    false
+                } else {
+                    self.dialog_state = DialogState::None;
+                    tracing::info!("Every tab with unsaved changes answered; closing the window");
+                    true
                 }
             }
         }

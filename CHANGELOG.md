@@ -39,10 +39,13 @@
 - **Help > Problems no longer overwrites older entries when the problem log can't be read at startup.** A failed
   read restarted the entry numbering at 1, so each new problem replaced an old one. The problem log now stays off
   for that session instead, and the Problems icon in the activity bar is dimmed while the log can't be read.
-- **A rust-pad window that can't keep its unsaved tabs for next time now asks before closing.** A second rust-pad
-  window can't open the session database the first one holds, and a window whose session autosave keeps failing
-  can't save its tabs either, so closing either window used to drop its unsaved tabs without a word. It now asks first,
-  also when it is closed from the taskbar while minimized.
+- **Closing rust-pad asks before it drops unsaved changes.** Closing the window (its close button, Alt+F4, File >
+  Exit or the taskbar, also while minimized) dropped unsaved edits to an opened file without a word: the next start
+  reopened the file from disk, and its undo history didn't carry over. Unsaved new tabs went the same way when Restore
+  Files on Startup was off, when they were over the session size limit, or in a window that can't keep its tabs.
+  rust-pad now asks Save & Close, Discard or Cancel for each such tab before the window closes. Quitting from the macOS
+  app menu (Cmd+Q) or the Dock, logging off and shutting down still close without asking; when rust-pad gets to
+  finish, Help > Problems lists the tabs whose changes weren't kept.
 - **Logs go to stderr, as CONTRIBUTING describes.** They went to stdout, so the capture commands in CONTRIBUTING
   saved nothing. Workspace log lines now also include the underlying cause of an error, not only its outer
   message.

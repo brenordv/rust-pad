@@ -39,7 +39,7 @@ simple, stable, and fast as possible.
 ## Features
 
 ### Editing
-- **Multi-tab interface** with session restore (reopen files from the last session, each back at the scroll position and cursor where you left it) and horizontal tab scrolling when tabs overflow
+- **Multi-tab interface** with session restore (reopen files from the last session, each back at the scroll position and cursor where you left it) and horizontal tab scrolling when tabs overflow; closing the window asks before dropping unsaved changes the next start wouldn't bring back, but quitting from the macOS app menu (Cmd+Q) or the Dock, logging off or shutting down doesn't
 - **Find/Replace** with regex support and search across the current tab, all open tabs, or a folder on disk. It opens as a separate, draggable window that you can move anywhere, including outside the main window (on platforms without multi-window support it falls back to an in-app dialog). Non-modal, so editing stays enabled; it auto-focuses the find field on open, pre-fills it with the current single-line selection, scrolls the viewport to the active match, and offers a session search-history dropdown. Enter or `F3` jumps to the next match and `Shift+F3` to the previous, so you can cycle through occurrences from the keyboard
 - **Find All results panel**: the **Find All** button lists every match in a panel above the status bar. The Scope selector chooses the current tab, all open tabs, or a folder; in the Folder scope a **Choose Folder...** button picks the folder to search. Each result shows `location:line  text`; double-click a result to jump to it, opening the file first for folder matches. When a folder search hits a limit, the panel reports how many results were truncated and how many files were skipped
 - **Search in Folder**: search the contents of every text file under a folder without opening them. Right-click a folder (or the workspace root) in the sidebar, or a file tab, and choose "Search in Folder..."; or select the Folder scope in Find/Replace. The search runs off the UI thread, skips binary and oversized files and VCS metadata (`.git`, `.hg`, `.svn`), stays within the chosen folder (symlinks and junctions pointing outside it are not followed), and is bounded so a huge tree cannot hang the app
@@ -414,7 +414,7 @@ Limits:
 - With two windows open, whichever closes last saves the settings, this one included.
 
 A second window, for example one opened while the setting was off, can't keep its unsaved tabs for the
-next start, because the first window holds the session data. It asks before closing with unsaved tabs.
+next start, because the first window holds the session data. When it closes, it asks about each of them.
 
 ## File Size Limits
 
