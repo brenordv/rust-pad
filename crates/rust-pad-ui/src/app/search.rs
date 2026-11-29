@@ -61,6 +61,13 @@ fn navigate_to_match(doc: &mut Document, mat: &SearchMatch) {
     doc.scroll_to_cursor = true;
 }
 
+/// Marks a document whose buffer the search engine replaced text in: it now
+/// has unsaved changes and a new content version.
+fn mark_replaced(doc: &mut Document) {
+    doc.modified = true;
+    doc.bump_version();
+}
+
 /// Builds a user-facing notice about truncation and skipped files, or `None`
 /// when the folder search covered everything (so partial results are never
 /// presented as complete).
@@ -483,7 +490,9 @@ impl App {
                     .replace_all(&mut doc.buffer, &replacement, &options)
                 {
                     Ok(count) => {
-                        doc.modified = true;
+                        if count > 0 {
+                            mark_replaced(doc);
+                        }
                         self.find_replace.status = format!("Replaced {count} occurrences");
                     }
                     Err(e) => {
@@ -635,7 +644,7 @@ impl App {
                     match engine.replace_all(&mut doc.buffer, &replacement, &options) {
                         Ok(count) => {
                             if count > 0 {
-                                doc.modified = true;
+                                mark_replaced(doc);
                                 total_replaced += count;
                             }
                         }
@@ -674,7 +683,7 @@ impl App {
             .replace_current(&mut doc.buffer, &replacement, &options)
         {
             Ok(true) => {
-                doc.modified = true;
+                mark_replaced(doc);
                 let count = self.find_replace.engine.match_count();
                 self.find_replace.status = format!("Replaced. {count} matches remaining");
             }
@@ -919,5 +928,94 @@ mod tests {
         );
         assert!(r.location_label.contains("f.txt") && !r.location_label.contains("root"));
         assert_eq!((r.line, r.col), (3, 1));
+    }
+
+    fn set_query(app: &mut App, query: &str) {
+        app.find_replace.find_text = query.to_string();
+        app.find_replace.options.query = query.to_string();
+    }
+
+    fn replace_app(text: &str, query: &str, replacement: &str) -> App {
+        let mut app = super::super::tests::test_app();
+        app.tabs.active_doc_mut().insert_text(text);
+        set_query(&mut app, query);
+        app.find_replace.replace_text = replacement.to_string();
+        app
+    }
+
+    #[test]
+    fn replace_bumps_the_content_version() {
+        let mut app = replace_app("hello world", "hello", "hi");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+        let before = app.tabs.active_doc().content_version;
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert_ne!(app.tabs.active_doc().content_version, before);
+    }
+
+    #[test]
+    fn replace_all_in_the_current_tab_bumps_the_content_version() {
+        let mut app = replace_app("foo bar foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        let before = app.tabs.active_doc().content_version;
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_ne!(app.tabs.active_doc().content_version, before);
+    }
+
+    #[test]
+    fn replace_all_across_tabs_bumps_only_the_tabs_it_changed() {
+        let mut app = replace_app("foo", "foo", "X");
+        app.tabs.new_tab();
+        app.tabs.active_doc_mut().insert_text("bar");
+        app.find_replace.scope = SearchScope::AllTabs;
+        app.handle_search_action(FindReplaceAction::Search);
+        let changed_before = app.tabs.documents[0].content_version;
+        let unchanged_before = app.tabs.documents[1].content_version;
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_ne!(app.tabs.documents[0].content_version, changed_before);
+        assert_eq!(app.tabs.documents[1].content_version, unchanged_before);
+    }
+
+    #[test]
+    fn a_save_that_completes_after_a_replace_all_keeps_the_tab_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replace.txt");
+        std::fs::write(&path, "foo bar").unwrap();
+        let mut app = super::super::tests::test_app();
+        app.tabs.open_file(&path).unwrap();
+        app.tabs.active_doc_mut().insert_text("foo ");
+        set_query(&mut app, "foo");
+        app.find_replace.replace_text = "X".to_string();
+        app.handle_search_action(FindReplaceAction::Search);
+        app.io_activity
+            .pending_saves
+            .push(crate::io_worker::PendingSave {
+                path: path.clone(),
+                content_version: app.tabs.active_doc().content_version,
+            });
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+        app.io_worker
+            .inject_response(crate::io_worker::IoResponse::FileSaved { path });
+        app.handle_io_responses();
+
+        assert!(app.tabs.active_doc().modified);
+    }
+
+    #[test]
+    fn replace_all_in_an_untitled_tab_changes_the_session_signature() {
+        let mut app = replace_app("foo bar", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        let before = app.session_snapshot_sig();
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_ne!(app.session_snapshot_sig(), before);
     }
 }

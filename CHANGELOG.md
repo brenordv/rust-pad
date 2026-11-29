@@ -14,6 +14,11 @@
 - **Pointing-hand cursor over links.** While Clickable links is on, holding Ctrl (Cmd on macOS) over a link shows
   the pointing hand, so you can see where a Ctrl+Click opens a link.
 
+### Fixed
+- **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the
+  tab as saved without the replacement, so closing it asked nothing and the change was lost. Replace All in an
+  untitled tab also wasn't picked up by the session autosave until the next keystroke.
+
 ## [3.2.4]
 
 ### Added
