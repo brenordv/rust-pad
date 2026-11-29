@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::single_instance::{try_acquire, LockOutcome};
+use crate::test_support::publish_request;
 
 fn sample_request() -> ForwardRequest {
     ForwardRequest {
@@ -191,11 +192,7 @@ fn shutdown_returns_the_lock_and_requests_nobody_received() {
     let guard = InstanceGuard::start(held_lock(dir.path()), dir.path()).unwrap();
     let id = Uuid::new_v4();
     let inbox = dir.path().join(INBOX_DIR_NAME);
-    std::fs::write(
-        inbox.join(format!("{id}.req")),
-        request_body(&sample_request()),
-    )
-    .unwrap();
+    publish_request(&inbox, id, &request_body(&sample_request()));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !names_in(&inbox).is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -254,11 +251,7 @@ fn the_reader_keeps_going_after_passes_fail() {
     std::fs::create_dir(&inbox).unwrap();
     let id = Uuid::new_v4();
 
-    std::fs::write(
-        inbox.join(format!("{id}.req")),
-        request_body(&sample_request()),
-    )
-    .unwrap();
+    publish_request(&inbox, id, &request_body(&sample_request()));
 
     assert_eq!(
         receive_within(&guard, Duration::from_secs(5)),
@@ -303,11 +296,7 @@ fn dropping_a_guard_with_undelivered_requests_releases_the_lock() {
     let dir = tempfile::tempdir().unwrap();
     let guard = InstanceGuard::start(held_lock(dir.path()), dir.path()).unwrap();
     let inbox = dir.path().join(INBOX_DIR_NAME);
-    std::fs::write(
-        inbox.join(format!("{}.req", Uuid::new_v4())),
-        request_body(&sample_request()),
-    )
-    .unwrap();
+    publish_request(&inbox, Uuid::new_v4(), &request_body(&sample_request()));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !names_in(&inbox).is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));

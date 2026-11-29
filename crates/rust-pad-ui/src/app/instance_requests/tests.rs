@@ -7,6 +7,7 @@ use egui::{ViewportCommand, ViewportId};
 use super::*;
 use crate::app::tests::test_app;
 use crate::single_instance::{try_acquire, InstanceGuard, LockOutcome};
+use crate::test_support::publish_request;
 
 fn tick(app: &mut App, raw: &egui::RawInput) -> Vec<ViewportCommand> {
     let ctx = egui::Context::default();
@@ -59,11 +60,11 @@ fn accepting_app(dir: &Path) -> App {
 
 fn drop_request(dir: &Path, request: &ForwardRequest) -> Uuid {
     let id = Uuid::new_v4();
-    std::fs::write(
-        dir.join("rust-pad-inbox").join(format!("{id}.req")),
-        serde_json::to_vec(request).unwrap(),
-    )
-    .unwrap();
+    publish_request(
+        &dir.join("rust-pad-inbox"),
+        id,
+        &serde_json::to_vec(request).unwrap(),
+    );
     id
 }
 

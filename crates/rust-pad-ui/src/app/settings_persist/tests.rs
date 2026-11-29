@@ -8,6 +8,7 @@ use uuid::Uuid;
 use super::*;
 use crate::app::tests::test_app;
 use crate::single_instance::{FallbackReason, ForwardRequest, InstanceGuard};
+use crate::test_support::publish_request;
 
 /// Serializes the tests that look for a message in the shared problem log,
 /// so one can't pass on a record another wrote.
@@ -130,11 +131,11 @@ fn turning_off_keeps_requests_the_reader_already_delivered() {
         new_file_text: Some("in flight".to_string()),
     };
     let inbox = data.join("rust-pad-inbox");
-    std::fs::write(
-        inbox.join(format!("{}.req", Uuid::new_v4())),
-        serde_json::to_vec(&request).unwrap(),
-    )
-    .unwrap();
+    publish_request(
+        &inbox,
+        Uuid::new_v4(),
+        &serde_json::to_vec(&request).unwrap(),
+    );
     wait_until("the reader to claim the request", || {
         std::fs::read_dir(&inbox).unwrap().next().is_none()
     });

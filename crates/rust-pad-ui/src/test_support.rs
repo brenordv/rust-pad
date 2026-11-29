@@ -1,4 +1,21 @@
-//! Helpers shared by the crate's headless egui tests.
+//! Helpers shared by the crate's tests.
+
+use std::path::Path;
+
+use uuid::Uuid;
+
+/// Publishes `body` into a launch-request `inbox` the way a launch does,
+/// written to `<id>.tmp` and then renamed to `<id>.req`, so a running reader
+/// never claims a half-written file.
+///
+/// # Panics
+///
+/// Panics if the file can't be written or renamed.
+pub(crate) fn publish_request(inbox: &Path, id: Uuid, body: &[u8]) {
+    let temp = inbox.join(format!("{id}.tmp"));
+    std::fs::write(&temp, body).unwrap();
+    std::fs::rename(&temp, inbox.join(format!("{id}.req"))).unwrap();
+}
 
 /// Returns a press of `key` with no modifiers.
 pub(crate) fn key_press(key: egui::Key) -> egui::Event {
