@@ -284,10 +284,9 @@ impl Document {
     /// Bumps the content version counter.
     ///
     /// Called by every method that mutates the buffer so that UI caches
-    /// can detect changes without comparing content. Code that changes
-    /// `buffer` directly calls it afterwards.
+    /// can detect changes without comparing content.
     #[inline]
-    pub fn bump_version(&mut self) {
+    fn bump_version(&mut self) {
         self.content_version = self.content_version.wrapping_add(1);
     }
 

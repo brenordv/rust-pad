@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use rust_pad_core::buffer::TextBuffer;
 use rust_pad_core::cursor::{char_to_pos, pos_to_char};
 use rust_pad_core::document::Document;
@@ -61,6 +62,15 @@ fn navigate_to_match(doc: &mut Document, mat: &SearchMatch) {
     doc.scroll_to_cursor = true;
 }
 
+/// Identifies `doc`'s current text, so the engine re-searches only when the
+/// document or its content version changed since the last search.
+fn doc_revision(doc: &Document) -> DocRevision {
+    DocRevision {
+        id: doc.id,
+        version: doc.content_version,
+    }
+}
+
 /// Returns the char index a backward search or a Replace starts from: the
 /// start of the primary selection, or the caret when nothing is selected.
 fn selection_start_char(doc: &Document) -> usize {
@@ -72,11 +82,27 @@ fn selection_start_char(doc: &Document) -> usize {
     pos_to_char(&doc.buffer, pos).unwrap_or(0)
 }
 
-/// Marks a document whose buffer the search engine replaced text in: it now
-/// has unsaved changes and a new content version.
-fn mark_replaced(doc: &mut Document) {
-    doc.modified = true;
-    doc.bump_version();
+/// Replaces every match `engine` holds in `doc` as one undo step and returns
+/// how many it replaced. The primary caret is clamped to the new text first,
+/// so the step never records a column past the end of a shortened line.
+/// Records nothing when there is no match, or when the text comes out
+/// unchanged.
+fn replace_all_as_one_step(
+    doc: &mut Document,
+    engine: &mut SearchEngine,
+    replacement: &str,
+    options: &SearchOptions,
+) -> anyhow::Result<usize> {
+    if engine.matches.is_empty() {
+        return Ok(0);
+    }
+    let snapshot = doc.snapshot_for_undo();
+    let count = engine
+        .replace_all(&mut doc.buffer, replacement, options)
+        .context("failed to replace the matches")?;
+    doc.cursor.move_to(doc.cursor.position, &doc.buffer);
+    doc.record_undo_from_snapshot(snapshot);
+    Ok(count)
 }
 
 /// Builds a user-facing notice about truncation and skipped files, or `None`
@@ -428,10 +454,7 @@ impl App {
                 if let Err(e) = self.find_replace.engine.find_all_versioned(
                     &doc.buffer,
                     &self.find_replace.options,
-                    Some(DocRevision {
-                        id: doc.id,
-                        version: doc.content_version,
-                    }),
+                    Some(doc_revision(doc)),
                 ) {
                     self.find_replace.status = format!("Error: {e}");
                 } else {
@@ -448,10 +471,7 @@ impl App {
                 let _ = self.find_replace.engine.find_all_versioned(
                     &doc.buffer,
                     &self.find_replace.options,
-                    Some(DocRevision {
-                        id: doc.id,
-                        version: doc.content_version,
-                    }),
+                    Some(doc_revision(doc)),
                 );
 
                 let cursor_char = pos_to_char(&doc.buffer, doc.cursor.position).unwrap_or(0);
@@ -468,10 +488,7 @@ impl App {
                 let _ = self.find_replace.engine.find_all_versioned(
                     &doc.buffer,
                     &self.find_replace.options,
-                    Some(DocRevision {
-                        id: doc.id,
-                        version: doc.content_version,
-                    }),
+                    Some(doc_revision(doc)),
                 );
 
                 // Use the selection start (not cursor/end) so FindPrev moves
@@ -491,22 +508,14 @@ impl App {
                 let options = self.find_replace.options.clone();
                 let doc = self.tabs.active_doc_mut();
                 let engine = &mut self.find_replace.engine;
-                if let Err(e) = engine.find_all_versioned(
-                    &doc.buffer,
-                    &options,
-                    Some(DocRevision {
-                        id: doc.id,
-                        version: doc.content_version,
-                    }),
-                ) {
+                if let Err(e) =
+                    engine.find_all_versioned(&doc.buffer, &options, Some(doc_revision(doc)))
+                {
                     self.find_replace.status = format!("Error: {e}");
                     return;
                 }
-                match engine.replace_all(&mut doc.buffer, &replacement, &options) {
+                match replace_all_as_one_step(doc, engine, &replacement, &options) {
                     Ok(count) => {
-                        if count > 0 {
-                            mark_replaced(doc);
-                        }
                         self.find_replace.status = format!("Replaced {count} occurrences");
                     }
                     Err(e) => {
@@ -650,13 +659,8 @@ impl App {
                 for doc in &mut self.tabs.documents {
                     let mut engine = SearchEngine::new();
                     let _ = engine.find_all(&doc.buffer, &options);
-                    match engine.replace_all(&mut doc.buffer, &replacement, &options) {
-                        Ok(count) => {
-                            if count > 0 {
-                                mark_replaced(doc);
-                                total_replaced += count;
-                            }
-                        }
+                    match replace_all_as_one_step(doc, &mut engine, &replacement, &options) {
+                        Ok(count) => total_replaced += count,
                         Err(e) => {
                             had_error = true;
                             error_msg = format!("Error: {e}");
@@ -690,14 +694,7 @@ impl App {
         let replacement = self.find_replace.replace_text.clone();
         let options = self.find_replace.options.clone();
         let engine = &mut self.find_replace.engine;
-        if let Err(e) = engine.find_all_versioned(
-            &doc.buffer,
-            &options,
-            Some(DocRevision {
-                id: doc.id,
-                version: doc.content_version,
-            }),
-        ) {
+        if let Err(e) = engine.find_all_versioned(&doc.buffer, &options, Some(doc_revision(doc))) {
             self.find_replace.status = format!("Error: {e}");
             return;
         }
@@ -710,6 +707,7 @@ impl App {
             return;
         };
         let len_before = doc.buffer.len_chars();
+        let snapshot = doc.snapshot_for_undo();
         match engine.replace_current(&mut doc.buffer, &replacement, &options) {
             Ok(true) => {
                 // The end of the inserted text. The sum comes first so a
@@ -718,8 +716,10 @@ impl App {
                 doc.cursor.clear_selection();
                 doc.cursor
                     .move_to(char_to_pos(&doc.buffer, caret), &doc.buffer);
+                // The undo step sets the flag only when the text changed, and
+                // the caret moved either way.
                 doc.scroll_to_cursor = true;
-                mark_replaced(doc);
+                doc.record_undo_from_snapshot(snapshot);
                 engine.find_next(caret);
                 let count = engine.match_count();
                 self.find_replace.status = format!("Replaced. {count} matches remaining");
@@ -1256,5 +1256,143 @@ mod tests {
 
         assert!(app.find_replace.status.starts_with("Error:"));
         assert_eq!(text_of(&app, 0), "foo bar");
+    }
+
+    fn replace_then_undo(text: &str) -> App {
+        let mut app = replace_app(text, "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+        app.handle_search_action(FindReplaceAction::Replace);
+        app.tabs.active_doc_mut().undo();
+        app
+    }
+
+    fn replace_all_then_undo(text: &str) -> App {
+        let mut app = replace_app(text, "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+        app.tabs.active_doc_mut().undo();
+        app
+    }
+
+    #[test]
+    fn undo_after_replace_restores_the_text_and_the_caret() {
+        let app = replace_then_undo("foo bar foo");
+
+        assert_eq!(text_of(&app, 0), "foo bar foo");
+        assert_eq!(app.tabs.active_doc().cursor.position, Position::new(0, 3));
+    }
+
+    #[test]
+    fn redo_after_undoing_a_replace_reapplies_it() {
+        let mut app = replace_then_undo("foo bar foo");
+
+        app.tabs.active_doc_mut().redo();
+
+        assert_eq!(text_of(&app, 0), "X bar foo");
+        assert_eq!(app.tabs.active_doc().cursor.position, Position::new(0, 1));
+    }
+
+    #[test]
+    fn undo_after_replace_all_restores_the_text_and_the_caret() {
+        let app = replace_all_then_undo("foo bar foo");
+
+        assert_eq!(text_of(&app, 0), "foo bar foo");
+        assert_eq!(app.tabs.active_doc().cursor.position, Position::new(0, 11));
+    }
+
+    #[test]
+    fn redo_after_undoing_a_replace_all_reapplies_it() {
+        let mut app = replace_all_then_undo("foo bar foo");
+
+        app.tabs.active_doc_mut().redo();
+
+        assert_eq!(text_of(&app, 0), "X bar X");
+        assert_eq!(app.tabs.active_doc().cursor.position, Position::new(0, 7));
+    }
+
+    #[test]
+    fn replace_all_across_tabs_is_one_undo_step_in_each_changed_tab() {
+        let mut app = super::super::tests::test_app();
+        app.tabs.active_doc_mut().buffer = TextBuffer::from("foo foo");
+        app.tabs.new_tab();
+        app.tabs.active_doc_mut().buffer = TextBuffer::from("foo");
+        app.tabs.new_tab();
+        app.tabs.active_doc_mut().buffer = TextBuffer::from("bar");
+        set_query(&mut app, "foo");
+        app.find_replace.replace_text = "X".to_string();
+        app.find_replace.scope = SearchScope::AllTabs;
+        app.handle_search_action(FindReplaceAction::Search);
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+        app.tabs.documents[0].undo();
+        app.tabs.documents[1].undo();
+
+        assert_eq!(text_of(&app, 0), "foo foo");
+        assert!(!app.tabs.documents[0].history.can_undo());
+        assert_eq!(text_of(&app, 1), "foo");
+        assert!(!app.tabs.documents[1].history.can_undo());
+        assert!(!app.tabs.documents[2].history.can_undo());
+    }
+
+    #[test]
+    fn undoing_past_a_replace_all_restores_the_earlier_edit_too() {
+        let mut app = replace_all_then_undo("foo bar foo");
+
+        app.tabs.active_doc_mut().undo();
+
+        assert_eq!(text_of(&app, 0), "");
+    }
+
+    #[test]
+    fn undo_after_replace_all_with_a_secondary_cursor_restores_every_cursor() {
+        let mut app = replace_app("foo foo", "foo", "X");
+        let doc = app.tabs.active_doc_mut();
+        doc.cursor.move_to(Position::new(0, 0), &doc.buffer);
+        let mut secondary = rust_pad_core::cursor::Cursor::new();
+        secondary.move_to(Position::new(0, 4), &doc.buffer);
+        doc.add_secondary_cursor(secondary);
+        app.handle_search_action(FindReplaceAction::Search);
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+        app.tabs.active_doc_mut().undo();
+
+        let doc = app.tabs.active_doc();
+        assert_eq!(text_of(&app, 0), "foo foo");
+        assert_eq!(doc.cursor.position, Position::new(0, 0));
+        let secondaries: Vec<Position> = doc.secondary_cursors.iter().map(|c| c.position).collect();
+        assert_eq!(secondaries, vec![Position::new(0, 4)]);
+    }
+
+    #[test]
+    fn replace_all_that_leaves_the_text_unchanged_keeps_find_next_working() {
+        let mut app = super::super::tests::test_app();
+        app.tabs.active_doc_mut().buffer = TextBuffer::from("foo bar foo");
+        set_query(&mut app, "foo");
+        app.find_replace.replace_text = "foo".to_string();
+        app.handle_search_action(FindReplaceAction::Search);
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+        app.handle_search_action(FindReplaceAction::FindNext);
+
+        let doc = app.tabs.active_doc();
+        assert!(!doc.modified);
+        assert!(!doc.history.can_undo());
+        assert_eq!(doc.selected_text().as_deref(), Some("foo"));
+        assert_eq!(app.find_replace.status, "1/2 matches");
+    }
+
+    #[test]
+    fn an_identical_replacement_still_brings_the_caret_into_view() {
+        let mut app = app_with_foo_on_lines_0_and_199("foo");
+        let before = text_of(&app, 0);
+        app.handle_search_action(FindReplaceAction::Search);
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        let doc = app.tabs.active_doc();
+        assert_eq!(text_of(&app, 0), before);
+        assert_eq!(doc.cursor.position, Position::new(199, 3));
+        assert!(doc.scroll_to_cursor);
     }
 }

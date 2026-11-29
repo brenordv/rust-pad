@@ -23,6 +23,9 @@
   Replace replaces the selected match, or the first match after the caret, scrolls to it, and the next Replace
   continues after the text it inserted instead of going back to the first match. An invalid regex now reports its
   error instead of replacing the previous search's matches.
+- **Replace and Replace All can be undone.** Each Replace, and each tab's part of a Replace All, is one Ctrl+Z step
+  that brings back the text from before it. Before, Replace recorded no undo step, so Ctrl+Z after one changed text
+  at positions the Replace had moved.
 
 ## [3.2.4]
 
