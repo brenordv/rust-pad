@@ -59,6 +59,7 @@ use rust_pad_core::history::{HistoryConfig, PersistenceLayer};
 use crate::dialogs::{FindReplaceDialog, GoToLineDialog};
 use crate::editor::EditorWidget;
 use crate::tabs::TabManager;
+use file_ops::CloseScope;
 
 /// How often to flush undo history to disk (in seconds).
 const FLUSH_INTERVAL_SECS: u64 = 30;
@@ -279,9 +280,6 @@ pub struct App {
     editor_kbd_focus: bool,
     /// Tab count on the previous frame, used to detect tab open/close.
     prev_tab_count: usize,
-    /// When true, the "Close All" operation is in progress and should
-    /// continue prompting for modified tabs after each dialog resolution.
-    closing_all: bool,
     /// Set once the user chose to close the window although its unsaved
     /// tabs can't be kept. Never cleared: nothing sends `CancelClose` after
     /// it is set.
@@ -375,7 +373,9 @@ pub struct App {
 pub(crate) enum DialogState {
     #[default]
     None,
-    ConfirmClose(usize),
+    /// The tab at `idx` has unsaved changes; asks whether to save, discard or
+    /// cancel. `scope` says what answering it continues.
+    ConfirmClose { idx: usize, scope: CloseScope },
     /// The user requested a reload-from-disk on a modified document.
     ConfirmReload,
     /// The window is closing with unsaved tabs that this window can't keep
@@ -686,7 +686,6 @@ impl App {
             prev_active_tab: 0,
             editor_kbd_focus: false,
             prev_tab_count: 0,
-            closing_all: false,
             close_confirmed: false,
             tab_drag: None,
             pane_tab_scroll_offset: [0.0; 2],
@@ -1336,7 +1335,7 @@ impl App {
 
     /// Shows the confirm-close dialog when a tab has unsaved changes.
     fn show_confirm_close_dialog(&mut self, ctx: &egui::Context) {
-        let DialogState::ConfirmClose(idx) = self.dialog_state else {
+        let DialogState::ConfirmClose { idx, scope } = self.dialog_state else {
             return;
         };
 
@@ -1367,29 +1366,26 @@ impl App {
             });
 
         match chosen {
-            Some(0) => self.confirm_close_save(idx),
-            Some(1) => self.confirm_close_discard(idx),
-            Some(2) => {
-                self.dialog_state = DialogState::None;
-                self.closing_all = false;
-            }
+            Some(0) => self.confirm_close_save(idx, scope),
+            Some(1) => self.confirm_close_discard(idx, scope),
+            Some(2) => self.dialog_state = DialogState::None,
             _ => {}
         }
 
         if !open {
             self.dialog_state = DialogState::None;
-            self.closing_all = false;
         }
     }
 
-    /// Handles the "Discard" choice of the confirm-close dialog.
-    fn confirm_close_discard(&mut self, idx: usize) {
+    /// Handles the "Discard" choice of the confirm-close dialog. `scope` is
+    /// the answered prompt's scope.
+    fn confirm_close_discard(&mut self, idx: usize, scope: CloseScope) {
         if idx < self.tabs.tab_count() {
             self.cleanup_session_for_tab(idx);
             self.tabs.close_tab(idx);
         }
         self.dialog_state = DialogState::None;
-        self.continue_close_all();
+        self.continue_close(scope);
     }
 
     /// Shows the confirm-reload dialog when the user wants to reload a modified document.
@@ -2258,7 +2254,6 @@ mod tests {
             prev_active_tab: 0,
             editor_kbd_focus: false,
             prev_tab_count: 0,
-            closing_all: false,
             close_confirmed: false,
             tab_drag: None,
             pane_tab_scroll_offset: [0.0; 2],
@@ -2322,7 +2317,13 @@ mod tests {
         app.tabs.active_doc_mut().insert_text("unsaved");
         app.request_close_tab(0);
         // Modified tab triggers confirm dialog
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::Tab
+            }
+        ));
         // Tab should still exist
         assert_eq!(app.tabs.tab_count(), 1);
     }
@@ -2878,7 +2879,10 @@ mod tests {
     #[test]
     fn test_is_dialog_open_confirm_close() {
         let mut app = test_app();
-        app.dialog_state = DialogState::ConfirmClose(0);
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::Tab,
+        };
         assert!(app.is_dialog_open());
     }
 
@@ -2931,7 +2935,10 @@ mod tests {
     #[test]
     fn test_is_modal_dialog_open_includes_confirm_close() {
         let mut app = test_app();
-        app.dialog_state = DialogState::ConfirmClose(0);
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::Tab,
+        };
         assert!(app.is_modal_dialog_open());
     }
 
@@ -5792,8 +5799,13 @@ mod tests {
         // Unmodified tab is closed, modified tab remains with ConfirmClose
         assert_eq!(app.tabs.tab_count(), 1);
         assert!(app.tabs.active_doc().modified);
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
-        assert!(app.closing_all);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
     }
 
     #[test]
@@ -5810,65 +5822,61 @@ mod tests {
         app.close_all_tabs();
         // All 3 are modified, first one prompted
         assert_eq!(app.tabs.tab_count(), 3);
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
-        assert!(app.closing_all);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
 
         // Simulate "Discard" for tab 0
         app.cleanup_session_for_tab(0);
         app.tabs.close_tab(0);
         app.dialog_state = DialogState::None;
-        app.continue_close_all();
+        app.continue_close(CloseScope::All);
 
         // Should prompt for the next modified tab
         assert_eq!(app.tabs.tab_count(), 2);
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(_)));
-        assert!(app.closing_all);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                scope: CloseScope::All,
+                ..
+            }
+        ));
 
         // Simulate "Discard" for next tab
-        let DialogState::ConfirmClose(idx) = app.dialog_state else {
+        let DialogState::ConfirmClose { idx, .. } = app.dialog_state else {
             panic!("expected ConfirmClose");
         };
         app.cleanup_session_for_tab(idx);
         app.tabs.close_tab(idx);
         app.dialog_state = DialogState::None;
-        app.continue_close_all();
+        app.continue_close(CloseScope::All);
 
         // Should prompt for the last modified tab
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(_)));
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                scope: CloseScope::All,
+                ..
+            }
+        ));
 
         // Simulate "Discard" for last tab
-        let DialogState::ConfirmClose(idx) = app.dialog_state else {
+        let DialogState::ConfirmClose { idx, .. } = app.dialog_state else {
             panic!("expected ConfirmClose");
         };
         app.cleanup_session_for_tab(idx);
         app.tabs.close_tab(idx);
         app.dialog_state = DialogState::None;
-        app.continue_close_all();
+        app.continue_close(CloseScope::All);
 
-        // All done: single blank tab, closing_all cleared
+        // All done: single blank tab, no prompt
         assert_eq!(app.tabs.tab_count(), 1);
         assert!(!app.tabs.active_doc().modified);
-        assert!(!app.closing_all);
         assert!(matches!(app.dialog_state, DialogState::None));
-    }
-
-    #[test]
-    fn test_close_all_cancel_stops_chain() {
-        let mut app = test_app();
-        app.tabs.active_doc_mut().insert_text("mod1");
-        app.new_tab();
-        app.tabs.active_doc_mut().insert_text("mod2");
-
-        app.close_all_tabs();
-        assert!(app.closing_all);
-
-        // Simulate "Cancel"
-        app.dialog_state = DialogState::None;
-        app.closing_all = false;
-
-        // Chain should be stopped; no more prompts
-        assert!(!app.closing_all);
-        assert_eq!(app.tabs.tab_count(), 2);
     }
 
     // ── Save a Copy ──────────────────────────────────────────────────
@@ -5974,16 +5982,15 @@ mod tests {
         app.close_all_tabs();
         // No modified tabs → everything closes, no dialog
         assert_eq!(app.tabs.tab_count(), 1);
-        assert!(!app.closing_all);
         assert!(matches!(app.dialog_state, DialogState::None));
     }
 
     #[test]
-    fn test_continue_close_all_noop_when_not_closing() {
+    fn test_continue_close_tab_scope_is_noop() {
         let mut app = test_app();
-        assert!(!app.closing_all);
+        app.tabs.active_doc_mut().insert_text("unsaved");
 
-        app.continue_close_all();
+        app.continue_close(CloseScope::Tab);
         // Should be a no-op
         assert!(matches!(app.dialog_state, DialogState::None));
     }
@@ -6053,7 +6060,6 @@ mod tests {
             app.tabs.documents.iter().any(|d| d.title == "pinned_clean"),
             "pinned tab must survive close_all_tabs"
         );
-        assert!(!app.closing_all);
         assert!(matches!(app.dialog_state, DialogState::None));
     }
 
@@ -6070,8 +6076,11 @@ mod tests {
 
         app.close_all_tabs();
         // Pinned modified tab is NOT prompted for; the unpinned modified tab is.
-        assert!(app.closing_all);
-        let DialogState::ConfirmClose(idx) = app.dialog_state else {
+        let DialogState::ConfirmClose {
+            idx,
+            scope: CloseScope::All,
+        } = app.dialog_state
+        else {
             panic!("expected ConfirmClose");
         };
         assert!(
@@ -6172,13 +6181,14 @@ mod tests {
     #[test]
     fn test_escape_closes_confirm_close_first() {
         let mut app = test_app();
-        app.dialog_state = DialogState::ConfirmClose(0);
-        app.closing_all = true;
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::All,
+        };
         app.settings_open = true;
 
         assert!(app.handle_escape_shortcut(egui::Key::Escape));
         assert!(matches!(app.dialog_state, DialogState::None));
-        assert!(!app.closing_all);
         // Settings should still be open; only one dialog per press
         assert!(app.settings_open);
     }
@@ -6288,8 +6298,10 @@ mod tests {
     fn test_escape_full_priority_chain() {
         let mut app = test_app();
         // Set up everything at once
-        app.dialog_state = DialogState::ConfirmClose(0);
-        app.closing_all = true;
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::All,
+        };
         app.settings_open = true;
         app.about_open = true;
         app.problems_open = true;
@@ -6299,7 +6311,6 @@ mod tests {
         // 1st Escape: ConfirmClose
         app.handle_escape_shortcut(egui::Key::Escape);
         assert!(matches!(app.dialog_state, DialogState::None));
-        assert!(!app.closing_all);
         assert!(app.settings_open);
 
         // 2nd Escape: Settings

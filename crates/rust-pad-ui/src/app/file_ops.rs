@@ -13,6 +13,16 @@ use rust_pad_config::session::generate_session_id;
 
 use super::{App, DialogState};
 
+/// What answering an Unsaved Changes prompt continues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseScope {
+    /// One tab's close; answering the prompt ends there.
+    Tab,
+    /// A Close All step; Save & Close or Discard prompts for the next
+    /// modified, unpinned tab.
+    All,
+}
+
 impl App {
     /// Opens a file dialog on a background thread.
     ///
@@ -111,9 +121,18 @@ impl App {
     }
 
     /// Requests closing a tab, prompting for unsaved changes if modified.
+    ///
+    /// A request for the tab an open Unsaved Changes prompt is asking about
+    /// does nothing, so the prompt keeps its tab and scope.
     pub(crate) fn request_close_tab(&mut self, idx: usize) {
+        if matches!(self.dialog_state, DialogState::ConfirmClose { idx: open, .. } if open == idx) {
+            return;
+        }
         if idx < self.tabs.tab_count() && self.tabs.documents[idx].modified {
-            self.dialog_state = DialogState::ConfirmClose(idx);
+            self.dialog_state = DialogState::ConfirmClose {
+                idx,
+                scope: CloseScope::Tab,
+            };
             self.confirm_focus = super::CONFIRM_CLOSE_CHOICES.len() - 1;
         } else if idx < self.tabs.tab_count() {
             // Persist scroll + cursor before the tab leaves memory, so
@@ -131,11 +150,11 @@ impl App {
     /// A file-backed tab is saved and closed; when the save fails it stays
     /// open with its changes, the failure is recorded in Help > Problems, and
     /// a Close All in progress ends. An untitled tab is sent to the Save As
-    /// flow and kept open.
-    pub(crate) fn confirm_close_save(&mut self, idx: usize) {
+    /// flow and kept open. `scope` is the answered prompt's scope.
+    pub(crate) fn confirm_close_save(&mut self, idx: usize, scope: CloseScope) {
         if idx >= self.tabs.tab_count() {
             self.dialog_state = DialogState::None;
-            self.continue_close_all();
+            self.continue_close(scope);
             return;
         }
         if self.tabs.documents[idx].file_path.is_some() {
@@ -144,30 +163,29 @@ impl App {
                     self.cleanup_session_for_tab(idx);
                     self.tabs.close_tab(idx);
                     self.dialog_state = DialogState::None;
-                    self.continue_close_all();
+                    self.continue_close(scope);
                 }
                 Err(e) => {
                     let title = self.tabs.documents[idx].title.as_str();
                     tracing::warn!(
                         file = %title,
+                        scope = ?scope,
                         error = %format!("{e:#}"),
                         "Save & Close failed; tab kept open"
                     );
-                    let mut message = format!(
-                        "Save & Close couldn't save '{title}', so the tab stays open with its changes: {e:#}"
-                    );
-                    if self.closing_all {
-                        message.push_str(". Close All stopped at this tab.");
-                    }
-                    crate::problem_log::log_problem(&message);
+                    let stopped = match scope {
+                        CloseScope::Tab => "",
+                        CloseScope::All => ". Close All stopped at this tab.",
+                    };
+                    crate::problem_log::log_problem(&format!(
+                        "Save & Close couldn't save '{title}', so the tab stays open with its changes: {e:#}{stopped}"
+                    ));
                     self.dialog_state = DialogState::None;
-                    self.closing_all = false;
                 }
             }
         } else {
             self.tabs.switch_to(idx);
             self.dialog_state = DialogState::None;
-            self.closing_all = false;
             self.save_as_dialog();
         }
     }
@@ -297,41 +315,30 @@ impl App {
             }
         }
 
-        // If modified, unpinned tabs remain, enter close-all mode and prompt
-        // for the first one.
-        if let Some(idx) = self
-            .tabs
-            .documents
-            .iter()
-            .position(|d| d.modified && !d.pinned)
-        {
-            self.closing_all = true;
-            self.tabs.switch_to(idx);
-            self.dialog_state = DialogState::ConfirmClose(idx);
-            self.confirm_focus = super::CONFIRM_CLOSE_CHOICES.len() - 1;
-        }
+        self.continue_close(CloseScope::All);
     }
 
-    /// Continues the close-all flow by prompting for the next modified tab.
-    ///
-    /// Called after a ConfirmClose dialog resolves when `closing_all` is true.
-    pub(crate) fn continue_close_all(&mut self) {
-        if !self.closing_all {
-            return;
-        }
-
-        if let Some(idx) = self
-            .tabs
-            .documents
-            .iter()
-            .position(|d| d.modified && !d.pinned)
-        {
-            self.tabs.switch_to(idx);
-            self.dialog_state = DialogState::ConfirmClose(idx);
-            self.confirm_focus = super::CONFIRM_CLOSE_CHOICES.len() - 1;
-        } else {
-            // No more modified tabs: close-all is complete
-            self.closing_all = false;
+    /// Prompts for the next tab the resolved prompt's scope continues to: for
+    /// `All`, the next modified, unpinned tab. Leaves the prompt as it is when
+    /// there is none.
+    pub(crate) fn continue_close(&mut self, scope: CloseScope) {
+        match scope {
+            CloseScope::Tab => {}
+            CloseScope::All => {
+                if let Some(idx) = self
+                    .tabs
+                    .documents
+                    .iter()
+                    .position(|d| d.modified && !d.pinned)
+                {
+                    self.tabs.switch_to(idx);
+                    self.dialog_state = DialogState::ConfirmClose {
+                        idx,
+                        scope: CloseScope::All,
+                    };
+                    self.confirm_focus = super::CONFIRM_CLOSE_CHOICES.len() - 1;
+                }
+            }
         }
     }
 }
@@ -340,6 +347,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::tests::test_app;
+    use crate::io_worker::IoResponse;
     use crate::test_support::{key_press, run_headless};
     use rust_pad_core::encoding::TextEncoding;
     use std::path::{Path, PathBuf};
@@ -398,12 +406,25 @@ mod tests {
             .find(|message| message.contains(needle))
     }
 
+    /// Returns an app with two untitled tabs holding "first" and "second",
+    /// both modified.
+    fn app_with_two_modified_tabs() -> App {
+        let mut app = test_app();
+        app.tabs.active_doc_mut().insert_text("first");
+        app.new_tab();
+        app.tabs.active_doc_mut().insert_text("second");
+        app
+    }
+
     #[test]
     fn save_and_close_keeps_the_tab_when_the_file_cannot_be_written() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app();
         let path = edit_unwritable_tab(&mut app, dir.path(), "save-close-unwritable.txt");
-        app.dialog_state = DialogState::ConfirmClose(0);
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::Tab,
+        };
         app.confirm_focus = 0;
         crate::problem_log::init_for_tests();
         let baseline = crate::problem_log::snapshot_record_count();
@@ -433,9 +454,12 @@ mod tests {
         let doc = app.tabs.active_doc_mut();
         doc.encoding = TextEncoding::Legacy("windows-1252");
         doc.insert_text("\u{1F600}");
-        app.dialog_state = DialogState::ConfirmClose(idx);
+        app.dialog_state = DialogState::ConfirmClose {
+            idx,
+            scope: CloseScope::Tab,
+        };
 
-        app.confirm_close_save(idx);
+        app.confirm_close_save(idx, CloseScope::Tab);
 
         let doc = &app.tabs.documents[idx];
         assert_eq!(doc.file_path.as_deref(), Some(path.as_path()));
@@ -453,14 +477,17 @@ mod tests {
         crate::problem_log::init_for_tests();
         let baseline = crate::problem_log::snapshot_record_count();
         app.close_all_tabs();
-        let DialogState::ConfirmClose(prompted) = app.dialog_state else {
+        let DialogState::ConfirmClose {
+            idx: prompted,
+            scope,
+        } = app.dialog_state
+        else {
             panic!("Close All didn't prompt for a modified tab");
         };
 
-        app.confirm_close_save(prompted);
+        app.confirm_close_save(prompted, scope);
 
         assert!(matches!(app.dialog_state, DialogState::None));
-        assert!(!app.closing_all);
         assert_eq!(app.tabs.tab_count(), 2);
         assert_eq!(
             app.tabs.documents[0].file_path.as_deref(),
@@ -483,10 +510,12 @@ mod tests {
         app.tabs.active_doc_mut().insert_text("untitled edit");
         open_edited_file(&mut app, dir.path(), "untitled-sibling.txt");
         hold_file_dialog_open(&mut app);
-        app.closing_all = true;
-        app.dialog_state = DialogState::ConfirmClose(0);
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::All,
+        };
 
-        app.confirm_close_save(0);
+        app.confirm_close_save(0, CloseScope::All);
 
         assert_eq!(app.tabs.tab_count(), 2);
         assert_eq!(app.tabs.active, 0);
@@ -494,7 +523,6 @@ mod tests {
         assert!(doc.file_path.is_none());
         assert_eq!(doc.buffer.to_string(), "untitled edit");
         assert!(matches!(app.dialog_state, DialogState::None));
-        assert!(!app.closing_all);
     }
 
     #[test]
@@ -502,9 +530,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app();
         let (idx, path) = open_edited_file(&mut app, dir.path(), "save-close-ok.txt");
-        app.dialog_state = DialogState::ConfirmClose(idx);
+        app.dialog_state = DialogState::ConfirmClose {
+            idx,
+            scope: CloseScope::Tab,
+        };
 
-        app.confirm_close_save(idx);
+        app.confirm_close_save(idx, CloseScope::Tab);
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited original");
         assert!(app
@@ -522,19 +553,137 @@ mod tests {
         let (_, first) = open_edited_file(&mut app, dir.path(), "close-all-first.txt");
         let (_, second) = open_edited_file(&mut app, dir.path(), "close-all-second.txt");
         app.close_all_tabs();
-        let DialogState::ConfirmClose(prompted) = app.dialog_state else {
+        let DialogState::ConfirmClose {
+            idx: prompted,
+            scope,
+        } = app.dialog_state
+        else {
             panic!("Close All didn't prompt for a modified tab");
         };
 
-        app.confirm_close_save(prompted);
+        app.confirm_close_save(prompted, scope);
 
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "edited original");
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
-        assert!(app.closing_all);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
         assert_eq!(app.tabs.tab_count(), 1);
         assert_eq!(
             app.tabs.documents[0].file_path.as_deref(),
             Some(second.as_path())
         );
+    }
+
+    #[test]
+    fn close_all_ends_when_another_dialog_replaces_its_prompt() {
+        let mut app = app_with_two_modified_tabs();
+        app.close_all_tabs();
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
+        app.io_worker.inject_response(IoResponse::FileTooLarge {
+            path: PathBuf::from("too-large.bin"),
+            message: "File is too large".to_string(),
+        });
+        app.handle_io_responses();
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmLargeFile { .. }
+        ));
+        app.handle_escape_shortcut(egui::Key::Escape);
+        app.request_close_tab(0);
+        app.confirm_focus = 1;
+
+        choose_highlighted_close_choice(&mut app);
+
+        assert_eq!(app.tabs.tab_count(), 1);
+        assert_eq!(app.tabs.documents[0].buffer.to_string(), "second");
+        assert!(app.tabs.documents[0].modified);
+        assert!(matches!(app.dialog_state, DialogState::None));
+    }
+
+    #[test]
+    fn a_close_for_another_tab_during_close_all_does_not_continue_it() {
+        let mut app = app_with_two_modified_tabs();
+        app.close_all_tabs();
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
+        app.request_close_tab(1);
+        app.confirm_focus = 1;
+
+        choose_highlighted_close_choice(&mut app);
+
+        assert_eq!(app.tabs.tab_count(), 1);
+        assert_eq!(app.tabs.documents[0].buffer.to_string(), "first");
+        assert!(matches!(app.dialog_state, DialogState::None));
+    }
+
+    #[test]
+    fn a_close_for_the_prompted_tab_leaves_the_close_all_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        open_edited_file(&mut app, dir.path(), "prompted.txt");
+        open_edited_file(&mut app, dir.path(), "next.txt");
+        app.close_all_tabs();
+        app.tabs.documents[0].save().unwrap();
+
+        app.request_close_tab(0);
+
+        assert_eq!(app.tabs.tab_count(), 2);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
+    }
+
+    #[test]
+    fn a_close_for_the_modified_prompted_tab_keeps_the_close_all_scope() {
+        let mut app = app_with_two_modified_tabs();
+        app.close_all_tabs();
+
+        app.request_close_tab(0);
+
+        assert_eq!(app.tabs.tab_count(), 2);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
+    }
+
+    #[test]
+    fn test_close_all_cancel_stops_chain() {
+        let mut app = app_with_two_modified_tabs();
+        app.close_all_tabs();
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
+
+        choose_highlighted_close_choice(&mut app);
+
+        assert!(matches!(app.dialog_state, DialogState::None));
+        assert_eq!(app.tabs.tab_count(), 2);
     }
 }

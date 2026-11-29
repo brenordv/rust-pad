@@ -50,6 +50,11 @@
   the tab even when the file couldn't be written (a read-only or locked file, a full disk, or a character the file's
   encoding can't hold), so the changes were lost without a message. The tab now stays open with its changes, the
   reason appears in Help > Problems, and Close All stops at that tab.
+- **Close All no longer comes back after its prompt was interrupted.** When another dialog (a file too large to
+  open, a file that couldn't be opened, a failed print) replaced a Close All prompt, closing a single tab later with
+  Save & Close or Discard went on to prompt for every other modified tab. Close All now ends when its prompt is
+  replaced. Closing a different modified tab while Close All is asking about one also ends Close All now; before,
+  answering that tab's prompt went back to Close All.
 
 ### Updated
 - Bumped `egui`, `eframe` and `egui_kittest` from `0.34.3` to `0.36.2`. egui now shapes text with the font's

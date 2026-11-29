@@ -301,11 +301,6 @@ impl App {
         // 1. DialogState-based modals (highest priority)
         match self.dialog_state {
             DialogState::None => {}
-            DialogState::ConfirmClose(_) => {
-                self.dialog_state = DialogState::None;
-                self.closing_all = false;
-                return true;
-            }
             _ => {
                 self.dialog_state = DialogState::None;
                 return true;

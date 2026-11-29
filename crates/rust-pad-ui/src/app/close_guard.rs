@@ -136,6 +136,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::file_ops::CloseScope;
     use crate::app::tests::test_app;
     use crate::test_support::{key_press, run_headless_output};
     use egui::{ViewportCommand, ViewportId};
@@ -349,14 +350,21 @@ mod tests {
     #[test]
     fn guard_keeps_an_open_dialog_and_close_all_in_progress() {
         let mut app = app_with_unsaved_tab();
-        app.dialog_state = DialogState::ConfirmClose(0);
-        app.closing_all = true;
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::All,
+        };
 
         let commands = run_guard(&mut app, &close_request(false));
 
         assert_eq!(commands, vec![ViewportCommand::CancelClose]);
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
-        assert!(app.closing_all);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
     }
 
     #[test]
