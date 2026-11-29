@@ -61,6 +61,17 @@ fn navigate_to_match(doc: &mut Document, mat: &SearchMatch) {
     doc.scroll_to_cursor = true;
 }
 
+/// Returns the char index a backward search or a Replace starts from: the
+/// start of the primary selection, or the caret when nothing is selected.
+fn selection_start_char(doc: &Document) -> usize {
+    let pos = doc
+        .cursor
+        .selection()
+        .map(|sel| sel.start())
+        .unwrap_or(doc.cursor.position);
+    pos_to_char(&doc.buffer, pos).unwrap_or(0)
+}
+
 /// Marks a document whose buffer the search engine replaced text in: it now
 /// has unsaved changes and a new content version.
 fn mark_replaced(doc: &mut Document) {
@@ -465,12 +476,7 @@ impl App {
 
                 // Use the selection start (not cursor/end) so FindPrev moves
                 // backward past the currently selected match instead of re-finding it.
-                let ref_pos = doc
-                    .cursor
-                    .selection()
-                    .map(|sel| sel.start())
-                    .unwrap_or(doc.cursor.position);
-                let cursor_char = pos_to_char(&doc.buffer, ref_pos).unwrap_or(0);
+                let cursor_char = selection_start_char(doc);
                 if let Some(idx) = self.find_replace.engine.find_prev(cursor_char) {
                     let total = self.find_replace.engine.match_count();
                     self.find_replace.status = format!("{}/{total} matches", idx + 1);
@@ -484,11 +490,19 @@ impl App {
                 let replacement = self.find_replace.replace_text.clone();
                 let options = self.find_replace.options.clone();
                 let doc = self.tabs.active_doc_mut();
-                match self
-                    .find_replace
-                    .engine
-                    .replace_all(&mut doc.buffer, &replacement, &options)
-                {
+                let engine = &mut self.find_replace.engine;
+                if let Err(e) = engine.find_all_versioned(
+                    &doc.buffer,
+                    &options,
+                    Some(DocRevision {
+                        id: doc.id,
+                        version: doc.content_version,
+                    }),
+                ) {
+                    self.find_replace.status = format!("Error: {e}");
+                    return;
+                }
+                match engine.replace_all(&mut doc.buffer, &replacement, &options) {
                     Ok(count) => {
                         if count > 0 {
                             mark_replaced(doc);
@@ -591,12 +605,7 @@ impl App {
                         .find_replace
                         .engine
                         .find_all(&doc.buffer, &self.find_replace.options);
-                    let ref_pos = doc
-                        .cursor
-                        .selection()
-                        .map(|sel| sel.start())
-                        .unwrap_or(doc.cursor.position);
-                    let cursor_char = pos_to_char(&doc.buffer, ref_pos).unwrap_or(0);
+                    let cursor_char = selection_start_char(doc);
 
                     if let Some(idx) = self.find_replace.engine.find_prev(cursor_char) {
                         let mat = self.find_replace.engine.matches[idx].clone();
@@ -672,19 +681,47 @@ impl App {
         }
     }
 
-    /// Replaces the current match in the active tab.
+    /// Replaces one match in the active tab's current text: the selected
+    /// match, or the first one after the caret (wrapping to the first match).
+    /// Leaves the caret after the inserted text and brings it into view, with
+    /// the engine's current match set to the one the next Replace takes.
     fn handle_replace_current(&mut self) {
         let doc = self.tabs.active_doc_mut();
         let replacement = self.find_replace.replace_text.clone();
         let options = self.find_replace.options.clone();
-        match self
-            .find_replace
-            .engine
-            .replace_current(&mut doc.buffer, &replacement, &options)
-        {
+        let engine = &mut self.find_replace.engine;
+        if let Err(e) = engine.find_all_versioned(
+            &doc.buffer,
+            &options,
+            Some(DocRevision {
+                id: doc.id,
+                version: doc.content_version,
+            }),
+        ) {
+            self.find_replace.status = format!("Error: {e}");
+            return;
+        }
+        let Some(match_end) = engine
+            .find_next(selection_start_char(doc))
+            .and_then(|idx| engine.matches.get(idx))
+            .map(|mat| mat.end)
+        else {
+            self.find_replace.status = "No match to replace".to_string();
+            return;
+        };
+        let len_before = doc.buffer.len_chars();
+        match engine.replace_current(&mut doc.buffer, &replacement, &options) {
             Ok(true) => {
+                // The end of the inserted text. The sum comes first so a
+                // replacement longer than the match can't underflow.
+                let caret = match_end + doc.buffer.len_chars() - len_before;
+                doc.cursor.clear_selection();
+                doc.cursor
+                    .move_to(char_to_pos(&doc.buffer, caret), &doc.buffer);
+                doc.scroll_to_cursor = true;
                 mark_replaced(doc);
-                let count = self.find_replace.engine.match_count();
+                engine.find_next(caret);
+                let count = engine.match_count();
                 self.find_replace.status = format!("Replaced. {count} matches remaining");
             }
             Ok(false) => {
@@ -738,6 +775,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_pad_core::cursor::Position;
     use rust_pad_core::document::Document;
     use rust_pad_core::search::SearchMatch;
 
@@ -1017,5 +1055,206 @@ mod tests {
         app.handle_search_action(FindReplaceAction::ReplaceAll);
 
         assert_ne!(app.session_snapshot_sig(), before);
+    }
+
+    fn text_of(app: &App, tab: usize) -> String {
+        app.tabs.documents[tab].buffer.to_string()
+    }
+
+    fn type_at_start(app: &mut App, text: &str) {
+        let doc = app.tabs.active_doc_mut();
+        doc.cursor.clear_selection();
+        doc.cursor.move_to(Position::new(0, 0), &doc.buffer);
+        doc.insert_text(text);
+    }
+
+    fn type_over(app: &mut App, start: usize, end: usize, text: &str) {
+        let doc = app.tabs.active_doc_mut();
+        navigate_to_match(
+            doc,
+            &SearchMatch {
+                start,
+                end,
+                line: 0,
+            },
+        );
+        doc.insert_text(text);
+    }
+
+    fn two_tab_app(first: &str, second: &str, query: &str, replacement: &str) -> App {
+        let mut app = replace_app(first, query, replacement);
+        app.tabs.new_tab();
+        app.tabs.active_doc_mut().insert_text(second);
+        app.tabs.switch_to(0);
+        app
+    }
+
+    fn app_with_foo_on_lines_0_and_199(replacement: &str) -> App {
+        let mut app = super::super::tests::test_app();
+        let text = format!("foo\n{}foo", "x\n".repeat(198));
+        app.tabs.active_doc_mut().buffer = TextBuffer::from(text.as_str());
+        set_query(&mut app, "foo");
+        app.find_replace.replace_text = replacement.to_string();
+        let doc = app.tabs.active_doc_mut();
+        doc.cursor.move_to(Position::new(150, 0), &doc.buffer);
+        doc.scroll_to_cursor = false;
+        app
+    }
+
+    #[test]
+    fn replace_all_after_an_edit_replaces_the_current_matches() {
+        let mut app = replace_app("foo bar foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        type_at_start(&mut app, "xx");
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_eq!(text_of(&app, 0), "xxX bar X");
+    }
+
+    #[test]
+    fn replace_all_after_switching_tabs_replaces_only_in_the_active_tab() {
+        let mut app = two_tab_app("foo here", "zz foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.tabs.switch_to(1);
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_eq!(text_of(&app, 1), "zz X");
+        assert_eq!(text_of(&app, 0), "foo here");
+    }
+
+    #[test]
+    fn replace_after_an_edit_replaces_the_first_match_after_the_caret() {
+        let mut app = replace_app("foo bar foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+        app.handle_search_action(FindReplaceAction::FindNext);
+        type_at_start(&mut app, "zz");
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert_eq!(text_of(&app, 0), "zzX bar foo");
+    }
+
+    #[test]
+    fn replace_after_switching_tabs_replaces_in_the_active_tab() {
+        let mut app = two_tab_app("foo", "bar foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+        app.tabs.switch_to(1);
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert_eq!(text_of(&app, 1), "bar X");
+        assert_eq!(text_of(&app, 0), "foo");
+    }
+
+    #[test]
+    fn replace_replaces_the_selected_match() {
+        let mut app = replace_app("foo foo foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+        app.handle_search_action(FindReplaceAction::FindNext);
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert_eq!(text_of(&app, 0), "foo X foo");
+    }
+
+    #[test]
+    fn consecutive_replaces_move_forward_through_the_matches() {
+        let mut app = replace_app("foo foo foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+        app.handle_search_action(FindReplaceAction::FindNext);
+
+        app.handle_search_action(FindReplaceAction::Replace);
+        let engine = &app.find_replace.engine;
+        let next_start = engine.current_match.map(|idx| engine.matches[idx].start);
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert_eq!(next_start, Some(6));
+        assert_eq!(text_of(&app, 0), "foo X X");
+    }
+
+    #[test]
+    fn a_replacement_containing_the_query_is_not_replaced_again() {
+        let mut app = replace_app("foo foo", "foo", "foobar");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.handle_search_action(FindReplaceAction::FindNext);
+
+        app.handle_search_action(FindReplaceAction::Replace);
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert_eq!(text_of(&app, 0), "foobar foobar");
+    }
+
+    #[test]
+    fn replace_brings_a_match_below_the_view_into_view() {
+        let mut app = app_with_foo_on_lines_0_and_199("X");
+        app.handle_search_action(FindReplaceAction::Search);
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        let doc = app.tabs.active_doc();
+        assert_eq!(line_text_for(&doc.buffer, 199), "X");
+        assert_eq!(doc.cursor.position, Position::new(199, 1));
+        assert!(doc.scroll_to_cursor);
+    }
+
+    #[test]
+    fn replace_all_across_tabs_after_an_edit_replaces_the_current_matches() {
+        let mut app = replace_app("foo", "foo", "X");
+        app.find_replace.scope = SearchScope::AllTabs;
+        app.handle_search_action(FindReplaceAction::Search);
+        type_at_start(&mut app, "zz");
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_eq!(text_of(&app, 0), "zzX");
+    }
+
+    #[test]
+    fn replace_all_after_the_matches_were_edited_away_replaces_nothing() {
+        let mut app = replace_app("foo bar foo", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        type_over(&mut app, 0, 3, "baz");
+        type_over(&mut app, 8, 11, "baz");
+        let before = app.tabs.active_doc().content_version;
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert!(app.find_replace.status.contains("0 occurrences"));
+        assert_eq!(text_of(&app, 0), "baz bar baz");
+        assert_eq!(app.tabs.active_doc().content_version, before);
+    }
+
+    #[test]
+    fn replace_with_an_invalid_regex_reports_the_error_and_changes_nothing() {
+        let mut app = replace_app("foo bar", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.find_replace.options.use_regex = true;
+        set_query(&mut app, "[invalid(");
+        app.handle_search_action(FindReplaceAction::Search);
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert!(app.find_replace.status.starts_with("Error:"));
+        assert_eq!(text_of(&app, 0), "foo bar");
+    }
+
+    #[test]
+    fn replace_all_with_an_invalid_regex_reports_the_error_and_changes_nothing() {
+        let mut app = replace_app("foo bar", "foo", "X");
+        app.handle_search_action(FindReplaceAction::Search);
+        app.find_replace.options.use_regex = true;
+        set_query(&mut app, "[invalid(");
+        app.handle_search_action(FindReplaceAction::Search);
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert!(app.find_replace.status.starts_with("Error:"));
+        assert_eq!(text_of(&app, 0), "foo bar");
     }
 }

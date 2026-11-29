@@ -18,6 +18,11 @@
 - **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the
   tab as saved without the replacement, so closing it asked nothing and the change was lost. Replace All in an
   untitled tab also wasn't picked up by the session autosave until the next keystroke.
+- **Replace and Replace All work on the text as it is now.** They reused the match positions from the last search,
+  so after typing in the document, or switching tabs, they could overwrite the wrong text. They search again first.
+  Replace replaces the selected match, or the first match after the caret, scrolls to it, and the next Replace
+  continues after the text it inserted instead of going back to the first match. An invalid regex now reports its
+  error instead of replacing the previous search's matches.
 
 ## [3.2.4]
 
