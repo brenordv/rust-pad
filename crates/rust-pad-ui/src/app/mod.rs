@@ -28,6 +28,7 @@ mod search;
 mod settings_dialog;
 mod settings_persist;
 mod shortcuts;
+mod single_pane;
 mod split;
 mod status_bar;
 mod sync_scroll;
@@ -58,7 +59,6 @@ use rust_pad_core::cursor::Position;
 use rust_pad_core::history::{HistoryConfig, PersistenceLayer};
 
 use crate::dialogs::{FindReplaceDialog, GoToLineDialog};
-use crate::editor::EditorWidget;
 use crate::tabs::TabManager;
 use close_guard::ExitRecheck;
 use file_ops::CloseScope;
@@ -205,6 +205,10 @@ pub struct App {
         egui::Rect,
         Option<egui::Rect>,
     )>,
+    /// Test-only capture of the editor rect from the last single-pane frame,
+    /// `None` until a single-pane frame renders.
+    #[cfg(test)]
+    pub(crate) test_single_pane_editor_rect: Option<egui::Rect>,
     pub find_replace: FindReplaceDialog,
     /// State for the Ctrl+Shift+U "cycle case" command: the case to apply next
     /// and the selection signature it applies to. `None` until the first press,
@@ -653,6 +657,8 @@ impl App {
             pending_find_nav: None,
             #[cfg(test)]
             test_pane_probe: Vec::new(),
+            #[cfg(test)]
+            test_single_pane_editor_rect: None,
             find_replace: FindReplaceDialog::new(),
             case_cycle: None,
             find_results: find_results::FindResultsPanel::default(),
@@ -1856,62 +1862,7 @@ impl eframe::App for App {
                     return;
                 }
 
-                // Tab strip lives inside the editor column (to the right of
-                // the activity bar and workspace panel), not across the full
-                // window width. Tabs paint their own full-height chrome, so
-                // the strip frame carries no inner margin.
-                egui::Panel::top("tab_bar")
-                    .exact_size(crate::app::resolved_theme::TAB_STRIP_HEIGHT)
-                    .frame(egui::Frame::new().fill(self.theme_ctrl.chrome.chrome_bg))
-                    .show(ui, |ui| {
-                        self.show_tab_bar(ui);
-                    });
-
-                if self.show_breadcrumb {
-                    egui::Panel::top("breadcrumb")
-                        .exact_size(crate::app::resolved_theme::BREADCRUMB_HEIGHT)
-                        .frame(
-                            egui::Frame::new()
-                                .fill(self.theme_ctrl.theme.bg_color)
-                                .inner_margin(egui::Margin::symmetric(10, 0)),
-                        )
-                        .show(ui, |ui| {
-                            self.show_breadcrumb_strip(ui);
-                        });
-                }
-
-                // When the sidebar owns keyboard input, suppress the editor's
-                // per-frame `auto_focus` so it releases egui focus and arrow
-                // keys reach the sidebar's tree navigation. A click in the
-                // editor reclaims ownership below.
-                let sidebar_kbd_active = self.workspace_sidebar.kbd_active;
-                let response = {
-                    let doc = self.tabs.active_doc_mut();
-                    let mut editor = EditorWidget::new(
-                        doc,
-                        &self.theme_ctrl.theme,
-                        Some(&self.theme_ctrl.syntax_highlighter),
-                    );
-                    editor.word_wrap = self.word_wrap;
-                    editor.show_special_chars = self.show_special_chars;
-                    editor.show_line_numbers = self.show_line_numbers;
-                    editor.dialog_open = dialog_open;
-                    editor.modal_dialog_open = modal_dialog_open;
-                    editor.max_zoom_level = self.theme_ctrl.max_zoom_level;
-                    editor.bookmarks = Some(&self.bookmarks);
-                    editor.auto_focus = !sidebar_kbd_active;
-                    editor.show(ui)
-                };
-
-                self.editor_kbd_focus = response.has_focus();
-
-                // A click in the editor returns keyboard ownership to it, so
-                // sidebar arrow navigation stops and the editor receives keys.
-                self.reclaim_kbd_on_editor_click(&response);
-
-                response.context_menu(|ui| {
-                    self.show_editor_context_menu(ui);
-                });
+                self.render_single_pane(ui, dialog_open, modal_dialog_open);
             });
 
         // Synchronized scrolling: propagate user-initiated viewport
@@ -2223,6 +2174,8 @@ mod tests {
             pending_find_nav: None,
             #[cfg(test)]
             test_pane_probe: Vec::new(),
+            #[cfg(test)]
+            test_single_pane_editor_rect: None,
             find_replace: FindReplaceDialog::new(),
             case_cycle: None,
             find_results: find_results::FindResultsPanel::default(),
