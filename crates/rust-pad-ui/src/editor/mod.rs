@@ -4,6 +4,8 @@ mod painter;
 pub(crate) mod render_cache;
 mod scrollbar;
 mod special_chars;
+#[cfg(test)]
+mod test_harness;
 mod theme;
 mod widget;
 mod wrap_map;

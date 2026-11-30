@@ -1,0 +1,245 @@
+//! A headless harness that drives the editor widget with pointer, modifier
+//! and key events, one egui pass per frame, and reads the document and the
+//! frame's output back.
+
+use egui::text::LayoutJob;
+use egui::{Color32, CursorIcon, Event, FontId, Modifiers, Pos2, Rect, Shape, TextFormat};
+use rust_pad_core::document::Document;
+
+use super::widget::{EditorWidget, SCROLLBAR_WIDTH, TEXT_LEFT_PADDING};
+use crate::editor::EditorTheme;
+use crate::test_support::{command_modifiers, run_headless_output};
+
+const SCREEN_HEIGHT: f32 = 400.0;
+
+struct FrameReport {
+    activated: Option<String>,
+    right_clicked: Option<String>,
+    cursor_icon: CursorIcon,
+}
+
+pub(super) struct Harness {
+    ctx: egui::Context,
+    pub(super) doc: Document,
+    theme: EditorTheme,
+    clickable_links: bool,
+    word_wrap: bool,
+    pub(super) line_numbers: bool,
+    pub(super) special_chars: bool,
+    pub(super) modal_dialog_open: bool,
+    screen: Rect,
+    time: f64,
+    pub(super) editor_rect: Rect,
+}
+
+impl Harness {
+    pub(super) fn new(
+        text: &str,
+        clickable_links: bool,
+        word_wrap: bool,
+        screen_width: f32,
+    ) -> Self {
+        let mut harness = Self {
+            ctx: egui::Context::default(),
+            doc: Document {
+                buffer: text.into(),
+                ..Default::default()
+            },
+            theme: EditorTheme::default(),
+            clickable_links,
+            word_wrap,
+            line_numbers: false,
+            special_chars: false,
+            modal_dialog_open: false,
+            screen: Rect::from_min_size(Pos2::ZERO, egui::vec2(screen_width, SCREEN_HEIGHT)),
+            time: 0.0,
+            editor_rect: Rect::NOTHING,
+        };
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+        harness
+    }
+
+    fn raw(&mut self, events: Vec<Event>) -> egui::RawInput {
+        self.time += 0.05;
+        egui::RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn frame(&mut self, events: Vec<Event>) -> Option<String> {
+        self.frame_report(events).activated
+    }
+
+    fn frame_report(&mut self, events: Vec<Event>) -> FrameReport {
+        let raw = self.raw(events);
+        let mut activated = None;
+        let mut right_clicked = None;
+        let mut editor_rect = Rect::NOTHING;
+        let output = run_headless_output(&self.ctx, raw, |ui| {
+            let mut editor = EditorWidget::new(&mut self.doc, &self.theme, None);
+            editor.show_line_numbers = self.line_numbers;
+            editor.show_special_chars = self.special_chars;
+            editor.modal_dialog_open = self.modal_dialog_open;
+            editor.word_wrap = self.word_wrap;
+            editor.clickable_links = self.clickable_links;
+            editor_rect = editor.show(ui).rect;
+            activated = editor.activated_link.take();
+            right_clicked = editor.right_clicked_link.take();
+        });
+        self.editor_rect = editor_rect;
+        FrameReport {
+            activated,
+            right_clicked,
+            cursor_icon: output.platform_output.cursor_icon,
+        }
+    }
+
+    fn frame_shapes(&mut self) -> Vec<Shape> {
+        let raw = self.raw(vec![]);
+        let output = run_headless_output(&self.ctx, raw, |ui| {
+            let mut editor = EditorWidget::new(&mut self.doc, &self.theme, None);
+            editor.show_line_numbers = false;
+            editor.word_wrap = self.word_wrap;
+            editor.clickable_links = self.clickable_links;
+            editor.show(ui);
+        });
+        output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect()
+    }
+
+    pub(super) fn char_width(&self) -> f32 {
+        let font_id = FontId::monospace(self.theme.font_size);
+        let mut job = LayoutJob::default();
+        job.append(
+            "M",
+            0.0,
+            TextFormat {
+                font_id,
+                ..Default::default()
+            },
+        );
+        self.ctx.fonts_mut(|f| f.layout_job(job)).rect.width()
+    }
+
+    fn line_height(&self) -> f32 {
+        self.theme.font_size * self.theme.line_height_factor
+    }
+
+    pub(super) fn text_left(&self) -> f32 {
+        self.editor_rect.min.x + TEXT_LEFT_PADDING
+    }
+
+    pub(super) fn chars_per_row(&self) -> usize {
+        ((self.editor_rect.width() - SCROLLBAR_WIDTH) / self.char_width()).floor() as usize
+    }
+
+    pub(super) fn point(&self, row: usize, col: usize) -> Pos2 {
+        Pos2::new(
+            self.text_left() + (col as f32 + 0.25) * self.char_width(),
+            self.editor_rect.min.y + (row as f32 + 0.5) * self.line_height(),
+        )
+    }
+
+    fn press(pos: Pos2, modifiers: Modifiers, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        }
+    }
+
+    fn secondary_press(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    pub(super) fn hover(&mut self, pos: Pos2, modifiers: Modifiers) -> CursorIcon {
+        self.frame(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(pos),
+        ]);
+        let icon = self.frame_report(vec![]).cursor_icon;
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        self.time += 1.0;
+        icon
+    }
+
+    pub(super) fn right_click(&mut self, pos: Pos2) -> Option<String> {
+        let mut link = self
+            .frame_report(vec![Event::PointerMoved(pos)])
+            .right_clicked;
+        link = link.or(self
+            .frame_report(vec![Self::secondary_press(pos, true)])
+            .right_clicked);
+        link = link.or(self
+            .frame_report(vec![Self::secondary_press(pos, false)])
+            .right_clicked);
+        self.time += 1.0;
+        link
+    }
+
+    pub(super) fn ctrl_drag_icon(&mut self, from: Pos2, to: Pos2) -> CursorIcon {
+        let modifiers = command_modifiers();
+        self.frame(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(from),
+        ]);
+        self.frame(vec![Self::press(from, modifiers, true)]);
+        self.frame(vec![Event::PointerMoved(to)]);
+        let icon = self.frame_report(vec![]).cursor_icon;
+        self.frame(vec![Self::press(to, modifiers, false)]);
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        self.time += 1.0;
+        icon
+    }
+
+    pub(super) fn click(&mut self, pos: Pos2, modifiers: Modifiers) -> Option<String> {
+        let mut link = self.frame(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(pos),
+        ]);
+        link = link.or(self.frame(vec![Self::press(pos, modifiers, true)]));
+        link = link.or(self.frame(vec![Self::press(pos, modifiers, false)]));
+        link = link.or(self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]));
+        self.time += 1.0;
+        link
+    }
+
+    pub(super) fn double_click(&mut self, pos: Pos2, modifiers: Modifiers) -> [Option<String>; 2] {
+        self.frame(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(pos),
+        ]);
+        self.frame(vec![Self::press(pos, modifiers, true)]);
+        let first = self.frame(vec![Self::press(pos, modifiers, false)]);
+        self.frame(vec![Self::press(pos, modifiers, true)]);
+        let second = self.frame(vec![Self::press(pos, modifiers, false)]);
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        self.time += 1.0;
+        [first, second]
+    }
+
+    pub(super) fn link_underlines(&mut self) -> Vec<[Pos2; 2]> {
+        let link_color: Color32 = self.theme.link_color;
+        self.frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::LineSegment { points, stroke } if stroke.color == link_color => Some(points),
+                _ => None,
+            })
+            .collect()
+    }
+}
