@@ -25,6 +25,12 @@
   and works only with the standard data folder, not with `--portable`. See the README for its limits.
 
 ### Fixed
+- **The open workspace comes back after a restart or shutdown.** Settings, including whether the workspace sidebar
+  was open, were saved only when rust-pad closed normally, so after Windows restarted or shut down with rust-pad
+  still open, the next start didn't reopen the workspace, and other settings changed since the last normal close
+  were lost too. Settings are now also saved within 30 seconds of a change. Each window saves only the settings it
+  changed, so a second rust-pad window (one opened from Explorer while single instance is off) no longer turns the
+  first window's open workspace or the single-instance setting back when it saves or closes.
 - **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the
   tab as saved without the replacement, so closing it asked nothing and the change was lost. Replace All in an
   untitled tab also wasn't picked up by the session autosave until the next keystroke.

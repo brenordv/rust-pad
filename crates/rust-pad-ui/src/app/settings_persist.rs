@@ -1,10 +1,41 @@
-//! Building the saved settings from the live app, and the single-instance
-//! setting, which is saved the moment it changes.
+//! Building the saved settings from the live app, the periodic settings save,
+//! and the single-instance setting, which is saved the moment it changes.
+//! Every save writes only the settings this window changed since its last
+//! save, so one window never writes back its stale copy of a setting another
+//! window changed.
 
 use rust_pad_config::AppConfig;
 
 use super::App;
 use crate::single_instance::{self, InstanceRole, LockOutcome, WantingReason};
+
+/// What this window last saved to the settings file, and whether saving is
+/// failing.
+#[derive(Debug, Default)]
+pub(crate) struct SettingsSaveState {
+    /// The settings this window last wrote, or took as saved when it loaded
+    /// them. `None` makes the next write save every setting.
+    last_saved: Option<AppConfig>,
+    /// A write failed, and since then no write has succeeded and no check
+    /// has found the settings already saved.
+    failing: bool,
+}
+
+impl SettingsSaveState {
+    /// The state of a window that just loaded its settings: `current` counts
+    /// as saved, except the theme when the load reset an unknown theme name
+    /// (`theme_reset`), so the reset theme reaches the file.
+    pub(crate) fn after_load(current: AppConfig, theme_reset: Option<&str>) -> Self {
+        let mut last_saved = current;
+        if let Some(previous) = theme_reset {
+            last_saved.current_theme = previous.to_string();
+        }
+        Self {
+            last_saved: Some(last_saved),
+            failing: false,
+        }
+    }
+}
 
 impl App {
     /// The settings to save, read from the live app state.
@@ -49,7 +80,10 @@ impl App {
             print_show_line_numbers: self.print_show_line_numbers,
             sync_scroll_enabled: self.sync_scroll_enabled,
             sync_scroll_horizontal: self.sync_scroll_horizontal,
-            workspace_sidebar_visible: self.workspace_sidebar.visible,
+            // The flag decides whether the next launch reopens the workspace,
+            // which only a window holding the workspace store can do.
+            workspace_sidebar_visible: self.workspace_sidebar.visible
+                && self.workspace_store.is_some(),
             workspace_sidebar_width: self.workspace_sidebar.width,
             show_hidden_files: self.workspace_sidebar.show_hidden,
             single_instance: self.instance.saved_setting(),
@@ -120,18 +154,69 @@ impl App {
     }
 
     /// Saves the current settings now. Returns `false` when they weren't
-    /// saved: saving is blocked for this session, or the save failed.
-    fn save_settings_now(&self) -> bool {
+    /// saved: saving is blocked for this session, or the save failed, which
+    /// starts a failing streak.
+    fn save_settings_now(&mut self) -> bool {
         if self.config_save_blocked {
             return false;
         }
-        match self.current_config().save(&self.config_path) {
+        let config = self.current_config();
+        match self.write_settings(config) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "Failed to save settings");
+                self.settings_save.failing = true;
                 false
             }
         }
+    }
+
+    /// Saves the settings when they changed since this window last saved
+    /// them. The first failure of a streak is reported in Help > Problems;
+    /// the save is tried again at the next call.
+    pub(crate) fn maybe_save_settings(&mut self) {
+        if self.config_save_blocked {
+            return;
+        }
+        let config = self.current_config();
+        if self.settings_save.last_saved.as_ref() == Some(&config) {
+            // Nothing is waiting to be saved, so a later failure starts a new
+            // streak and is reported.
+            self.settings_save.failing = false;
+            tracing::trace!("Settings save skipped: unchanged");
+            return;
+        }
+        match self.write_settings(config) {
+            Ok(()) => tracing::debug!("Settings saved"),
+            Err(e) if self.settings_save.failing => {
+                tracing::debug!(error = %format!("{e:#}"), "Settings save still failing");
+            }
+            Err(e) => {
+                self.settings_save.failing = true;
+                crate::problem_log::warn_problem(&format!(
+                    "Couldn't save settings: {e:#}. Changes since the last save may be lost if \
+                     rust-pad doesn't close normally."
+                ));
+            }
+        }
+    }
+
+    /// Writes `config` to the settings file, saving only the settings that
+    /// differ from what this window last saved and keeping the file's value
+    /// for the rest. A success ends a failing streak and says so in
+    /// Help > Problems.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`AppConfig::save_changes`]; nothing counts as
+    /// saved then.
+    pub(crate) fn write_settings(&mut self, config: AppConfig) -> anyhow::Result<()> {
+        config.save_changes(self.settings_save.last_saved.as_ref(), &self.config_path)?;
+        self.settings_save.last_saved = Some(config);
+        if std::mem::take(&mut self.settings_save.failing) {
+            crate::problem_log::info_problem("Settings are being saved again.");
+        }
+        Ok(())
     }
 }
 

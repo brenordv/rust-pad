@@ -415,7 +415,8 @@ Limits:
   opened. How many were lost shows up in Help → Problems: right away for a window that closed, and in the
   next window that opens new launches after a crash.
 - When the running window doesn't answer, a launch waits up to 5 seconds and then opens its own window.
-- With two windows open, whichever closes last saves the settings, this one included.
+- With two windows open, each window saves only the settings it changed, this one included; when both
+  change the same setting, the later save wins.
 
 A second window, for example one opened while the setting was off, can't keep its unsaved tabs for the
 next start, because the first window holds the session data. When it closes, it asks about each of them.

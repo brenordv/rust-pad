@@ -203,6 +203,9 @@ pub struct App {
     /// Set when the unparsable settings file could not be moved aside at
     /// load time; saving must be skipped so the original is never clobbered.
     config_save_blocked: bool,
+    /// What this window last saved to the settings file, and whether saving
+    /// is failing.
+    settings_save: settings_persist::SettingsSaveState,
     clipboard: Option<arboard::Clipboard>,
     dialog_state: DialogState,
     /// Highlighted choice index for the active confirm dialog (close/reload).
@@ -667,6 +670,7 @@ impl App {
             ),
             config_path,
             config_save_blocked: config_report.save_blocked,
+            settings_save: settings_persist::SettingsSaveState::default(),
             clipboard: arboard::Clipboard::new().ok(),
             dialog_state: DialogState::None,
             confirm_focus: 0,
@@ -757,6 +761,13 @@ impl App {
         // Seed the view-state fingerprint with the just-restored values so the
         // first flush tick doesn't re-persist an unchanged view.
         app.last_view_state_sig = Some(app.view_state_sig());
+
+        // The settings as this window now runs them count as saved, so its
+        // saves write only what changes from here on.
+        app.settings_save = settings_persist::SettingsSaveState::after_load(
+            app.current_config(),
+            config_report.theme_reset.as_deref(),
+        );
 
         app
     }
@@ -1916,6 +1927,7 @@ impl eframe::App for App {
             self.tabs.flush_all_history();
             self.maybe_autosave_session();
             self.maybe_persist_view_states();
+            self.maybe_save_settings();
             self.last_flush = Instant::now();
         }
 
@@ -1967,8 +1979,8 @@ impl eframe::App for App {
         let config = self.current_config();
         if self.config_save_blocked {
             tracing::warn!("Config save suppressed: broken settings file could not be moved aside");
-        } else if let Err(e) = config.save(&self.config_path) {
-            crate::problem_log::warn_problem(&format!("Failed to save config on exit: {e}"));
+        } else if let Err(e) = self.write_settings(config) {
+            crate::problem_log::warn_problem(&format!("Failed to save config on exit: {e:#}"));
         }
     }
 }
@@ -2016,8 +2028,8 @@ impl App {
         });
     }
 
-    /// The geometry persisted on exit: the last floating capture with the
-    /// live maximized flag folded in.
+    /// The geometry to save: the last floating capture with the live
+    /// maximized flag folded in.
     fn exit_window_geometry(&self) -> Option<rust_pad_config::WindowGeometry> {
         self.captured_geometry.map(|mut g| {
             g.maximized = self.window_maximized;
@@ -2187,6 +2199,7 @@ mod tests {
             },
             config_path: std::path::PathBuf::from("rust-pad.json"),
             config_save_blocked: false,
+            settings_save: Default::default(),
             clipboard: None,
             dialog_state: DialogState::None,
             confirm_focus: 0,

@@ -1,9 +1,16 @@
 /// Application configuration: load, save, merge, and sanitize.
-use std::path::PathBuf;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::theme::{all_builtin_themes, ThemeDefinition};
+
+/// Default for [`AppConfig::max_zoom_level`].
+const DEFAULT_MAX_ZOOM_LEVEL: f32 = 15.0;
 
 /// When to remove dead (non-existent) files from the recent files list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -14,7 +21,7 @@ pub enum RecentFilesCleanup {
     Both,
 }
 
-/// Persisted window geometry, captured on exit and restored at startup.
+/// Persisted window geometry, saved with the settings and restored at startup.
 ///
 /// The monitor size at save time is recorded so the restore path can tell
 /// whether the saved position still lands on a visible screen.
@@ -109,7 +116,7 @@ pub struct ConfigLoadReport {
 }
 
 /// Top-level application configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub current_theme: String,
@@ -196,7 +203,7 @@ impl Default for AppConfig {
         Self {
             current_theme: "System".to_string(),
             current_zoom_level: 1.0,
-            max_zoom_level: 15.0,
+            max_zoom_level: DEFAULT_MAX_ZOOM_LEVEL,
             word_wrap: false,
             show_special_chars: false,
             show_line_numbers: true,
@@ -356,12 +363,7 @@ impl AppConfig {
     /// reader never sees a half-written file. When `path` is a symlink, the
     /// file it points to is replaced and the link is kept.
     pub fn save(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-                crate::permissions::set_owner_only_dir_permissions(parent);
-            }
-        }
+        Self::create_parent_dir(path)?;
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         let target = Self::save_target(path)?;
         let temp = Self::save_temp_path(&target);
@@ -382,6 +384,102 @@ impl AppConfig {
             }
         }
         result
+    }
+
+    /// Saves the settings in `self` that differ from `base` over the file at
+    /// `path`, keeping the file's value for every other setting, so a save
+    /// never writes back a stale copy of a setting changed in the file since
+    /// `base`. The file's settings are normalized the way loading does before
+    /// they are kept. With no `base`, `self` is saved whole and the file isn't
+    /// read. With a `base` and no file, `self` is saved whole; with a `base`
+    /// and an unparsable file, the file is moved aside to `<path>.bak` first,
+    /// then `self` is saved whole. The read and the write happen under an
+    /// exclusive lock on `<path>.lock`, so two saves to the same path never
+    /// interleave.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings folder can't be created, the lock
+    /// can't be taken, the file can't be read, an unparsable file can't be
+    /// moved aside, a changed setting has no valid saved form (a NaN or
+    /// infinite float), or the write fails. The file is left as it was in
+    /// every case but a failed write.
+    pub fn save_changes(&self, base: Option<&AppConfig>, path: &Path) -> anyhow::Result<()> {
+        Self::create_parent_dir(path).context("Couldn't create the settings folder")?;
+        let _lock = Self::lock_settings(path).context("Couldn't lock the settings file")?;
+        let merged = match base {
+            Some(base) => self.merged_over_file(base, path)?,
+            None => None,
+        };
+        merged
+            .as_ref()
+            .unwrap_or(self)
+            .save(path)
+            .context("Couldn't write the settings file")
+    }
+
+    /// `self` merged over the settings file at `path`: the file's settings,
+    /// normalized the way loading does, with every setting that differs
+    /// between `self` and `base` taken from `self`. `Ok(None)` when there is
+    /// no file, or when an unparsable file was moved aside to `<path>.bak`.
+    fn merged_over_file(&self, base: &AppConfig, path: &Path) -> anyhow::Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("Couldn't read the settings file"),
+        };
+        let mut on_disk = match serde_json::from_str::<AppConfig>(&text) {
+            Ok(config) => config,
+            Err(e) => {
+                tracing::warn!(error = %e, "The settings file can't be parsed; moving it aside");
+                if !Self::backup_broken_file(path) {
+                    anyhow::bail!("The settings file can't be parsed and couldn't be moved aside");
+                }
+                return Ok(None);
+            }
+        };
+        on_disk.with_builtins_merged();
+        on_disk.sanitize();
+
+        let mut merged = to_json_map(&on_disk)?;
+        let base = to_json_map(base)?;
+        for (key, value) in to_json_map(self)? {
+            if base.get(&key) != Some(&value) {
+                merged.insert(key, value);
+            }
+        }
+        let merged = serde_json::from_value(Value::Object(merged))
+            .context("The changed settings have no valid saved form")?;
+        Ok(Some(merged))
+    }
+
+    /// Takes an exclusive lock on the sibling file `<path>.lock` (created
+    /// owner-only on Unix when missing), blocking until it is free. The lock
+    /// is held until the returned handle is dropped.
+    fn lock_settings(path: &Path) -> io::Result<File> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(PathBuf::from(name))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Creates the folder holding `path`, owner-only, when it doesn't exist.
+    fn create_parent_dir(path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+                crate::permissions::set_owner_only_dir_permissions(parent);
+            }
+        }
+        Ok(())
     }
 
     /// The file [`save`](Self::save) replaces: `path` itself, or the file it
@@ -513,6 +611,9 @@ impl AppConfig {
     /// Returns the previous `current_theme` when it named an unknown theme
     /// and had to be reset to "System", so callers can tell the user.
     pub fn sanitize(&mut self) -> Option<String> {
+        if !self.max_zoom_level.is_finite() {
+            self.max_zoom_level = DEFAULT_MAX_ZOOM_LEVEL;
+        }
         self.max_zoom_level = self.max_zoom_level.max(1.0);
         self.current_zoom_level = self.current_zoom_level.clamp(0.5, self.max_zoom_level);
         self.font_size = self.font_size.clamp(6.0, 72.0);
@@ -562,6 +663,14 @@ impl AppConfig {
 
         theme_reset
     }
+}
+
+/// `config` as a JSON object keyed by setting name. `AppConfig` derives
+/// `Serialize` and holds no map with non-string keys, so neither conversion
+/// fails in practice; an error would still reach the caller.
+fn to_json_map(config: &AppConfig) -> anyhow::Result<Map<String, Value>> {
+    let value = serde_json::to_value(config).context("Couldn't convert the settings to JSON")?;
+    serde_json::from_value(value).context("The settings didn't convert to a JSON object")
 }
 
 #[cfg(test)]
@@ -1715,5 +1824,205 @@ mod tests {
         let loaded = AppConfig::load_or_create(&path);
 
         assert!(loaded.clickable_links);
+    }
+
+    // ── save_changes ────────────────────────────────────────────────
+
+    fn read_saved(path: &Path) -> AppConfig {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn with_word_wrap() -> AppConfig {
+        AppConfig {
+            word_wrap: true,
+            ..Default::default()
+        }
+    }
+
+    fn open_lock_file(path: &Path) -> File {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(PathBuf::from(name))
+            .unwrap()
+    }
+
+    #[test]
+    fn save_changes_keeps_a_setting_another_window_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        with_word_wrap().save(&path).unwrap();
+        let mine = AppConfig {
+            workspace_sidebar_visible: true,
+            ..Default::default()
+        };
+
+        mine.save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        let saved = read_saved(&path);
+        assert!(saved.workspace_sidebar_visible);
+        assert!(saved.word_wrap);
+    }
+
+    #[test]
+    fn save_changes_without_a_base_saves_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        with_word_wrap().save(&path).unwrap();
+
+        AppConfig::default().save_changes(None, &path).unwrap();
+
+        assert_eq!(read_saved(&path), AppConfig::default());
+    }
+
+    #[test]
+    fn save_changes_without_a_file_saves_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings").join("config.json");
+
+        with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        assert_eq!(read_saved(&path), with_word_wrap());
+    }
+
+    #[test]
+    fn save_changes_moves_an_unparsable_file_aside_and_saves_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+
+        with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        let backup = std::fs::read_to_string(dir.path().join("config.json.bak")).unwrap();
+        assert_eq!(backup, "not json");
+        assert_eq!(read_saved(&path), with_word_wrap());
+    }
+
+    #[test]
+    fn save_changes_leaves_an_unparsable_file_it_cant_move_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+        let backup = dir.path().join("config.json.bak");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("keep.txt"), "x").unwrap();
+
+        let result = with_word_wrap().save_changes(Some(&AppConfig::default()), &path);
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn save_changes_reports_a_file_it_cant_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::create_dir(&path).unwrap();
+
+        let result = with_word_wrap().save_changes(Some(&AppConfig::default()), &path);
+
+        assert!(result.is_err());
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn save_changes_refuses_a_setting_with_no_saved_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig::default().save(&path).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mine = AppConfig {
+            font_size: f32::NAN,
+            ..Default::default()
+        };
+
+        let result = mine.save_changes(Some(&AppConfig::default()), &path);
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn save_changes_writes_an_out_of_range_file_value_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"max_zoom_level": 1e39, "font_size": 1e39}"#).unwrap();
+
+        with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        let saved = read_saved(&path);
+        assert!(saved.word_wrap);
+        assert!((saved.max_zoom_level - DEFAULT_MAX_ZOOM_LEVEL).abs() < f32::EPSILON);
+        assert!((saved.font_size - 72.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn lock_settings_holds_the_lock_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let guard = AppConfig::lock_settings(&path).unwrap();
+        let other = open_lock_file(&path);
+
+        let while_held = other.try_lock();
+        drop(guard);
+        let after_drop = other.try_lock();
+
+        assert!(matches!(while_held, Err(std::fs::TryLockError::WouldBlock)));
+        assert!(after_drop.is_ok());
+    }
+
+    #[test]
+    fn save_changes_waits_for_a_held_settings_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig::default().save(&path).unwrap();
+        let held = AppConfig::lock_settings(&path).unwrap();
+        let saver = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                with_word_wrap().save_changes(Some(&AppConfig::default()), &path)
+            })
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let finished_while_held = saver.is_finished();
+        drop(held);
+        saver.join().unwrap().unwrap();
+
+        assert!(!finished_while_held);
+        assert!(read_saved(&path).word_wrap);
+    }
+
+    #[test]
+    fn sanitize_replaces_a_max_zoom_that_isnt_finite() {
+        let mut positive = AppConfig {
+            max_zoom_level: f32::INFINITY,
+            ..Default::default()
+        };
+        let mut negative = AppConfig {
+            max_zoom_level: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        let mut below_one = AppConfig {
+            max_zoom_level: -2.0,
+            ..Default::default()
+        };
+
+        positive.sanitize();
+        negative.sanitize();
+        below_one.sanitize();
+
+        assert!((positive.max_zoom_level - DEFAULT_MAX_ZOOM_LEVEL).abs() < f32::EPSILON);
+        assert!((negative.max_zoom_level - DEFAULT_MAX_ZOOM_LEVEL).abs() < f32::EPSILON);
+        assert!((below_one.max_zoom_level - 1.0).abs() < f32::EPSILON);
     }
 }
