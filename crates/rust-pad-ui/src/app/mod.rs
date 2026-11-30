@@ -434,7 +434,7 @@ impl App {
     /// [`FONT_FAMILY_MEDIUM`] / [`FONT_FAMILY_SEMIBOLD`], built on top of the
     /// full proportional list so icons and fallback glyphs render inside
     /// bold chrome labels too.
-    fn install_fonts(ctx: &egui::Context) {
+    pub(crate) fn install_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
         for (name, bytes) in [
             (

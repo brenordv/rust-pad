@@ -1972,7 +1972,13 @@ impl<'a> EditorWidget<'a> {
         ((line_height - row_height) / 2.0).max(0.0)
     }
 
-    /// Measures the width of a single character in the monospace font.
+    /// Measures the editor's character cell: the advance of "M" in the
+    /// monospace font.
+    ///
+    /// The advance is the distance the layout moves its pen per glyph, so a
+    /// grid of advances lines up with the drawn text at every column. The
+    /// galley's rect width is rounded to 1/32 point, and a grid built on it
+    /// drifts from the glyphs by that rounding error times the column.
     fn measure_char_width(&self, ui: &Ui, font_id: &FontId) -> f32 {
         let mut job = LayoutJob::default();
         job.append(
@@ -1984,7 +1990,13 @@ impl<'a> EditorWidget<'a> {
             },
         );
         let galley = ui.fonts_mut(|f| f.layout_job(job));
-        galley.rect.width()
+        // Layout keeps one glyph per char, so "M" always has a glyph; the
+        // rect width stands in only for a galley with none.
+        galley
+            .rows
+            .first()
+            .and_then(|row| row.glyphs.first())
+            .map_or(galley.rect.width(), |glyph| glyph.advance_width)
     }
 
     /// Computes gutter width based on line count (0 when line numbers are hidden).
@@ -2006,7 +2018,12 @@ impl<'a> EditorWidget<'a> {
 
 #[cfg(test)]
 mod tests {
+    use egui::Modifiers;
+    use rust_pad_config::AppConfig;
+
+    use super::super::test_harness::Harness;
     use super::*;
+    use crate::app::App;
     use crate::test_support::run_headless;
 
     // ── line_content_string ─────────────────────────────────────────
@@ -2376,6 +2393,123 @@ mod tests {
                 );
             }
         });
+    }
+
+    // ── character cell ──────────────────────────────────────────────
+
+    const LONG_LINE_LEN: usize = 2000;
+    const LONG_LINE_COL: usize = 1000;
+    const LONG_LINE_SCREEN_WIDTH: f32 = 20_000.0;
+
+    fn app_fonts_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        App::install_fonts(&ctx);
+        run_headless(&ctx, egui::RawInput::default(), |_| {});
+        ctx
+    }
+
+    /// The "M" glyph's advance and its galley's rect width at `size` in the
+    /// context's monospace font.
+    fn m_advance_and_rect_width(ctx: &egui::Context, size: f32) -> (f32, f32) {
+        let mut job = LayoutJob::default();
+        job.append(
+            "M",
+            0.0,
+            TextFormat {
+                font_id: FontId::monospace(size),
+                ..Default::default()
+            },
+        );
+        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        (galley.rows[0].glyphs[0].advance_width, galley.rect.width())
+    }
+
+    fn layout_char_width(ui: &Ui, size: f32) -> f32 {
+        let mut doc = Document {
+            buffer: "hello\n".into(),
+            ..Default::default()
+        };
+        let theme = EditorTheme {
+            font_size: size,
+            font_id: FontId::monospace(size),
+            ..EditorTheme::default()
+        };
+        let mut widget = EditorWidget::new(&mut doc, &theme, None);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        widget.compute_layout(ui, rect, None).char_width
+    }
+
+    fn long_line_harness() -> Harness {
+        Harness::with_app_fonts(&"a".repeat(LONG_LINE_LEN), LONG_LINE_SCREEN_WIDTH)
+    }
+
+    /// How far a grid on the rect width misses glyph `LONG_LINE_COL`, as a
+    /// fraction of the advance, at the app's default font size.
+    fn rect_width_grid_miss_in_cells() -> f32 {
+        let (advance, rect_width) =
+            m_advance_and_rect_width(&app_fonts_context(), AppConfig::default().font_size);
+        LONG_LINE_COL as f32 * (rect_width - advance).abs() / advance
+    }
+
+    #[test]
+    fn cell_width_is_the_glyph_advance_not_the_rounded_layout_width() {
+        let ctx = app_fonts_context();
+        let app_size = AppConfig::default().font_size;
+        let theme_size = EditorTheme::default().font_size;
+        let (app_advance, app_rect_width) = m_advance_and_rect_width(&ctx, app_size);
+        let (theme_advance, theme_rect_width) = m_advance_and_rect_width(&ctx, theme_size);
+        assert!((app_advance - app_rect_width).abs() > 1e-3);
+        assert!((theme_advance - theme_rect_width).abs() > 1e-3);
+        let mut app_cell = 0.0;
+        let mut theme_cell = 0.0;
+
+        run_headless(&ctx, egui::RawInput::default(), |ui| {
+            app_cell = layout_char_width(ui, app_size);
+            theme_cell = layout_char_width(ui, theme_size);
+        });
+
+        assert!(
+            (app_cell - app_advance).abs() < 1e-4,
+            "{app_size} px: cell {app_cell}, advance {app_advance}"
+        );
+        assert!(
+            (theme_cell - theme_advance).abs() < 1e-4,
+            "{theme_size} px: cell {theme_cell}, advance {theme_advance}"
+        );
+    }
+
+    #[test]
+    fn caret_at_column_1000_of_a_long_line_is_drawn_at_its_glyph() {
+        assert!(rect_width_grid_miss_in_cells() > 0.25);
+        let mut harness = long_line_harness();
+        harness.doc.cursor.position = Position::new(0, LONG_LINE_COL);
+        harness.doc.cursor_activity_time = harness.time;
+
+        let caret_x = harness.caret_x();
+        let glyph_x = harness.drawn_glyph_x(0, LONG_LINE_COL);
+
+        assert!(
+            caret_x.is_some_and(|x| (x - glyph_x).abs() < 1.0),
+            "caret at {caret_x:?}, glyph at {glyph_x}"
+        );
+    }
+
+    #[test]
+    fn click_on_column_1000_of_a_long_line_places_the_caret_there() {
+        assert!(rect_width_grid_miss_in_cells() > 0.25);
+        let mut harness = long_line_harness();
+        let (advance, _) =
+            m_advance_and_rect_width(&app_fonts_context(), AppConfig::default().font_size);
+        let glyph_x = harness.drawn_glyph_x(0, LONG_LINE_COL);
+        let row_y = harness.point(0, 0).y;
+
+        harness.click(Pos2::new(glyph_x + advance * 0.25, row_y), Modifiers::NONE);
+        let after_left_click = harness.doc.cursor.position;
+        harness.click(Pos2::new(glyph_x + advance * 0.75, row_y), Modifiers::NONE);
+        let after_right_click = harness.doc.cursor.position;
+
+        assert_eq!(after_left_click, Position::new(0, LONG_LINE_COL));
+        assert_eq!(after_right_click, Position::new(0, LONG_LINE_COL + 1));
     }
 
     /// Centering offset: zero when the row fills the line, half the slack

@@ -32,6 +32,10 @@
 - **Shift+Tab with no selection can be undone.** Removing the indent from the caret's line is now one Ctrl+Z step
   and counts as an edit. Before, it recorded no undo step, so a later Ctrl+Z could change the wrong text, and a
   Replace right after it could use match positions from before the indent was removed.
+- **Clicks and the caret line up with the text on long lines.** The editor measured its character cell a little off
+  (its width was rounded to 1/32 of a point), so on lines longer than a few hundred characters a click could
+  land one character away and the caret could sit beside its character; at column 1000 the caret was about 6
+  pixels off.
 
 ## [3.2.4]
 

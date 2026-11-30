@@ -2,13 +2,16 @@
 //! and key events, one egui pass per frame, and reads the document and the
 //! frame's output back.
 
+use egui::epaint::TextShape;
 use egui::text::LayoutJob;
 use egui::{
     Color32, CursorIcon, Event, FontId, Id, Modifiers, Pos2, Rect, Sense, Shape, TextFormat,
 };
+use rust_pad_config::AppConfig;
 use rust_pad_core::document::Document;
 
 use super::widget::{EditorWidget, SCROLLBAR_WIDTH, TEXT_LEFT_PADDING};
+use crate::app::App;
 use crate::editor::EditorTheme;
 use crate::test_support::{command_modifiers, run_headless, run_headless_output};
 
@@ -53,13 +56,45 @@ impl Harness {
         word_wrap: bool,
         screen_width: f32,
     ) -> Self {
+        Self::build(
+            egui::Context::default(),
+            EditorTheme::default(),
+            text,
+            clickable_links,
+            word_wrap,
+            screen_width,
+        )
+    }
+
+    /// A harness on the app's own fonts at the app's default font size,
+    /// with links and word wrap off.
+    pub(super) fn with_app_fonts(text: &str, screen_width: f32) -> Self {
+        let ctx = egui::Context::default();
+        App::install_fonts(&ctx);
+        let font_size = AppConfig::default().font_size;
+        let theme = EditorTheme {
+            font_size,
+            font_id: FontId::monospace(font_size),
+            ..EditorTheme::default()
+        };
+        Self::build(ctx, theme, text, false, false, screen_width)
+    }
+
+    fn build(
+        ctx: egui::Context,
+        theme: EditorTheme,
+        text: &str,
+        clickable_links: bool,
+        word_wrap: bool,
+        screen_width: f32,
+    ) -> Self {
         let mut harness = Self {
-            ctx: egui::Context::default(),
+            ctx,
             doc: Document {
                 buffer: text.into(),
                 ..Default::default()
             },
-            theme: EditorTheme::default(),
+            theme,
             clickable_links,
             word_wrap,
             line_numbers: false,
@@ -306,5 +341,38 @@ impl Harness {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The screen x of glyph `col` on the editor's text row `row`, as the
+    /// next frame draws it: the text shape's x plus its row's and glyph's
+    /// offsets. This is the whole-pixel origin epaint gives the glyph; with
+    /// subpixel binning the ink can sit up to 0.75 px right of it.
+    pub(super) fn drawn_glyph_x(&mut self, row: usize, col: usize) -> f32 {
+        let mut texts: Vec<TextShape> = self
+            .frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        texts.sort_by(|a, b| a.pos.y.total_cmp(&b.pos.y));
+        let text = &texts[row];
+        let placed = &text.galley.rows[0];
+        text.pos.x + placed.pos.x + placed.glyphs[col].pos.x
+    }
+
+    /// The screen x of the primary caret the next frame draws, or `None`
+    /// when it draws none.
+    pub(super) fn caret_x(&mut self) -> Option<f32> {
+        let cursor_color = self.theme.cursor_color;
+        self.frame_shapes()
+            .into_iter()
+            .find_map(|shape| match shape {
+                Shape::LineSegment { points, stroke } if stroke.color == cursor_color => {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
     }
 }
