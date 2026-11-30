@@ -69,6 +69,9 @@ pub struct EditorTheme {
     pub secondary_cursor_color: Color32,
     /// Underline color for clickable links.
     pub link_color: Color32,
+    /// Link underline color the theme sets itself. While it is `Some`,
+    /// `link_color` equals it after both `from_config` and `with_chrome`.
+    pub link_color_override: Option<Color32>,
     /// How line endings are marked when special characters are shown.
     pub eol_marker: EolMarkerStyle,
     /// Fill of the compact EOL chip (Chip marker style).
@@ -92,6 +95,7 @@ impl EditorTheme {
     /// Builds an `EditorTheme` from config colors, font size, and the
     /// theme-metric line height factor.
     pub fn from_config(editor: &EditorColors, font_size: f32, line_height_factor: f32) -> Self {
+        let link_color_override = editor.link_color.map(color32);
         Self {
             font_size,
             font_id: FontId::monospace(font_size),
@@ -119,7 +123,8 @@ impl EditorTheme {
             gutter_font_factor: 1.0,
             gutter_number_padding: LEGACY_GUTTER_NUMBER_PADDING,
             secondary_cursor_color: LEGACY_SECONDARY_CURSOR_COLOR,
-            link_color: LEGACY_LINK_COLOR,
+            link_color: link_color_override.unwrap_or(LEGACY_LINK_COLOR),
+            link_color_override,
             eol_marker: EolMarkerStyle::LegacyBadges,
             crlf_chip_bg: Color32::TRANSPARENT,
             crlf_chip_text: color32(editor.special_char_color),
@@ -128,7 +133,8 @@ impl EditorTheme {
 
     /// Applies the chrome-direction values to the editor theme: EOL marker
     /// style, gutter emphasis, the themed secondary caret, and the link
-    /// underline color. Legacy themes keep every pre-redesign value.
+    /// underline color, unless the theme sets its own. Legacy themes keep
+    /// every pre-redesign value.
     pub fn with_chrome(mut self, chrome: &ChromeTheme, metrics: &Metrics) -> Self {
         self.eol_marker = metrics.eol_marker;
         if metrics.style != MetricsStyle::Legacy {
@@ -136,7 +142,7 @@ impl EditorTheme {
             self.gutter_font_factor = CHROME_GUTTER_FONT_FACTOR;
             self.gutter_number_padding = CHROME_GUTTER_NUMBER_PADDING;
             self.secondary_cursor_color = chrome.accent_dim;
-            self.link_color = chrome.accent;
+            self.link_color = self.link_color_override.unwrap_or(chrome.accent);
             self.crlf_chip_bg = chrome.crlf_chip_bg;
             self.crlf_chip_text = chrome.crlf_chip_text;
         }
@@ -280,6 +286,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn from_config_takes_the_theme_link_color() {
+        let config = EditorColors {
+            link_color: Some(rust_pad_config::HexColor::rgb(0xAA, 0x11, 0x22)),
+            ..Default::default()
+        };
+
+        let theme = EditorTheme::from_config(&config, 14.0, LEGACY_LINE_HEIGHT_FACTOR);
+
+        assert_eq!(theme.link_color, Color32::from_rgb(0xAA, 0x11, 0x22));
+    }
+
     // ── with_chrome ────────────────────────────────────────────────
 
     #[test]
@@ -363,6 +381,24 @@ mod tests {
             .with_chrome(&chrome, &metrics);
 
         assert_eq!(theme.link_color, LEGACY_LINK_COLOR);
+    }
+
+    #[test]
+    fn with_chrome_keeps_the_theme_link_color_over_the_accent() {
+        let def: rust_pad_config::theme::ThemeDefinition = serde_json::from_str(
+            r##"{"name": "My Aurora", "dark_mode": true, "chrome": {}, "editor": {"link_color": "#AA1122"}}"##,
+        )
+        .unwrap();
+        let (chrome, _) = ChromeTheme::from_definition(&def);
+        let metrics = Metrics::for_definition(&def);
+        let theme_link_color = Color32::from_rgb(0xAA, 0x11, 0x22);
+        assert_ne!(metrics.style, MetricsStyle::Legacy);
+        assert_ne!(chrome.accent, theme_link_color);
+
+        let theme = EditorTheme::from_config(&def.editor, 14.0, metrics.line_height_factor)
+            .with_chrome(&chrome, &metrics);
+
+        assert_eq!(theme.link_color, theme_link_color);
     }
 
     // ── Clone ──────────────────────────────────────────────────────

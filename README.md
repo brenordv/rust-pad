@@ -323,8 +323,10 @@ Only the bundled themes listed above are available. Loading custom `.tmTheme` fi
 
 Theme colors are specified as hex strings (`"#RRGGBB"` or `"#RRGGBBAA"`) and cover:
 
-- **Editor colors**: background, text, cursor, selection, line numbers, line number background, current line highlight, modified/saved line indicators, gutter separator, scrollbar (track, thumb idle/hover/active), occurrence highlight, matching bracket highlight, special character color
+- **Editor colors**: background, text, cursor, selection, line numbers, line number background, current line highlight, modified/saved line indicators, gutter separator, scrollbar (track, thumb idle/hover/active), occurrence highlight, matching bracket highlight, special character color, and an optional link color (`link_color`)
 - **UI colors**: inherited from egui's built-in visuals, overridden per-theme
+
+`link_color` is the underline color for clickable links. It's optional: a theme that leaves it out underlines links in its `ui` `accent_color` if it has a `chrome` block, and in `#4285F4` if it doesn't.
 
 Example custom theme entry:
 

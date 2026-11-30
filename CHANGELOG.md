@@ -16,6 +16,9 @@
 - **Alt+Click adds a cursor.** Alt+Click (Option+Click on macOS) in the editor adds a cursor at the click and keeps
   the cursors already there, whether Clickable links is on or off. On Linux, a desktop that moves windows with Alt
   and the mouse can take the click first.
+- **Theme link color.** A theme can set the clickable-link underline color with an optional `link_color` in its
+  `editor` block. A theme without it keeps the derived color: its `accent_color` when it has a `chrome` block,
+  `#4285F4` otherwise.
 
 ### Fixed
 - **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the
