@@ -3,7 +3,9 @@
 //! frame's output back.
 
 use egui::text::LayoutJob;
-use egui::{Color32, CursorIcon, Event, FontId, Modifiers, Pos2, Rect, Shape, TextFormat};
+use egui::{
+    Color32, CursorIcon, Event, FontId, Id, Modifiers, Pos2, Rect, Sense, Shape, TextFormat,
+};
 use rust_pad_core::document::Document;
 
 use super::widget::{EditorWidget, SCROLLBAR_WIDTH, TEXT_LEFT_PADDING};
@@ -11,6 +13,8 @@ use crate::editor::EditorTheme;
 use crate::test_support::{command_modifiers, run_headless, run_headless_output};
 
 const SCREEN_HEIGHT: f32 = 400.0;
+const DIALOG_AREA: &str = "harness dialog";
+const DIALOG_FIELD: &str = "harness dialog field";
 
 struct FrameReport {
     activated: Option<String>,
@@ -27,9 +31,14 @@ pub(super) struct Harness {
     pub(super) line_numbers: bool,
     pub(super) special_chars: bool,
     pub(super) modal_dialog_open: bool,
+    pub(super) auto_focus: bool,
+    /// When set, each frame also draws a dialog stand-in: an area of its own
+    /// over this screen rectangle, filled by one clickable, focusable field.
+    pub(super) dialog: Option<Rect>,
     screen: Rect,
     pub(super) time: f64,
     pub(super) editor_rect: Rect,
+    editor_id: Id,
 }
 
 impl Harness {
@@ -51,9 +60,12 @@ impl Harness {
             line_numbers: false,
             special_chars: false,
             modal_dialog_open: false,
+            auto_focus: true,
+            dialog: None,
             screen: Rect::from_min_size(Pos2::ZERO, egui::vec2(screen_width, SCREEN_HEIGHT)),
             time: 0.0,
             editor_rect: Rect::NOTHING,
+            editor_id: Id::NULL,
         };
         harness.frame(vec![]);
         harness.frame(vec![]);
@@ -80,6 +92,7 @@ impl Harness {
         let mut activated = None;
         let mut right_clicked = None;
         let mut editor_rect = Rect::NOTHING;
+        let mut editor_id = Id::NULL;
         let output = run_headless_output(&self.ctx, raw, |ui| {
             let mut editor = EditorWidget::new(&mut self.doc, &self.theme, None);
             editor.show_line_numbers = self.line_numbers;
@@ -87,16 +100,43 @@ impl Harness {
             editor.modal_dialog_open = self.modal_dialog_open;
             editor.word_wrap = self.word_wrap;
             editor.clickable_links = self.clickable_links;
-            editor_rect = editor.show(ui).rect;
+            editor.auto_focus = self.auto_focus;
+            let response = editor.show(ui);
+            editor_rect = response.rect;
+            editor_id = response.id;
             activated = editor.activated_link.take();
             right_clicked = editor.right_clicked_link.take();
+            if let Some(rect) = self.dialog {
+                egui::Area::new(Id::new(DIALOG_AREA))
+                    .fixed_pos(rect.min)
+                    .show(ui.ctx(), |ui| {
+                        let (field, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+                        ui.interact(field, Id::new(DIALOG_FIELD), Sense::click());
+                    });
+            }
         });
         self.editor_rect = editor_rect;
+        self.editor_id = editor_id;
         FrameReport {
             activated,
             right_clicked,
             cursor_icon: output.platform_output.cursor_icon,
         }
+    }
+
+    pub(super) fn editor_has_focus(&self) -> bool {
+        self.ctx.memory(|m| m.has_focus(self.editor_id))
+    }
+
+    pub(super) fn dialog_has_focus(&self) -> bool {
+        self.ctx.memory(|m| m.has_focus(Id::new(DIALOG_FIELD)))
+    }
+
+    /// Moves the keyboard focus to the dialog stand-in's field, as a dialog
+    /// that grabs focus when it opens does.
+    pub(super) fn focus_dialog(&mut self) {
+        self.ctx
+            .memory_mut(|m| m.request_focus(Id::new(DIALOG_FIELD)));
     }
 
     /// Runs one pass with `events` that draws nothing, so the editor gets no

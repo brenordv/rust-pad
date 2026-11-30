@@ -504,6 +504,8 @@ impl<'a> EditorWidget<'a> {
                 wrap_map,
             );
         }
+        let clicked_or_drag_started =
+            !pointer_on_scrollbar && (response.clicked() || response.drag_started());
         if self.take_add_cursor_click(
             ui,
             response,
@@ -512,7 +514,9 @@ impl<'a> EditorWidget<'a> {
             layout.char_width,
             wrap_map,
         ) {
-            response.request_focus();
+            if clicked_or_drag_started {
+                response.request_focus();
+            }
             return;
         }
         if !pointer_on_scrollbar
@@ -527,7 +531,7 @@ impl<'a> EditorWidget<'a> {
         {
             return;
         }
-        if !pointer_on_scrollbar && (response.clicked() || response.drag_started()) {
+        if clicked_or_drag_started {
             self.handle_mouse_click(ui, response, layout, wrap_map);
             response.request_focus();
         }

@@ -1,7 +1,7 @@
 //! Alt+Click (Option+Click on macOS) adds a secondary cursor in the editor
 //! widget.
 
-use egui::{Modifiers, PointerButton, Rect, Response, Ui};
+use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
 
 use rust_pad_core::cursor::{Cursor, Position};
 
@@ -34,7 +34,12 @@ impl<'a> EditorWidget<'a> {
     /// selects no word. Nothing is added for a press outside the text area,
     /// on a caret, inside a selection, or when the editor shows another
     /// document by the release. The gesture never clears cursors, moves the
-    /// primary cursor, selects text or opens a link. Every new press decides
+    /// primary cursor, selects text or opens a link.
+    ///
+    /// Each frame's primary button events are read in order. A held press
+    /// whose release is the frame's first primary event adds its cursor
+    /// before a press later in the same frame is decided, and that press is
+    /// decided by its own position and modifiers. Every new press decides
     /// again, which also ends a press whose release never arrived.
     pub(super) fn take_add_cursor_click(
         &mut self,
@@ -46,65 +51,51 @@ impl<'a> EditorWidget<'a> {
         wrap_map: Option<&WrapMap>,
     ) -> bool {
         let id = response.id;
-        let (pressed, released, down, alt_only) = ui.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_released(),
-                i.pointer.primary_down(),
-                i.modifiers.matches_exact(Modifiers::ALT),
-            )
-        });
-        if pressed {
-            let pressed_on_editor =
-                response.is_pointer_button_down_on() || response.clicked_by(PointerButton::Primary);
-            if !(pressed_on_editor && alt_only) {
-                ui.ctx().data_mut(|d| d.remove::<AltPress>(id));
-                return false;
+        let ((release_first, last_press), down) =
+            ui.input(|i| (primary_button_events(&i.events), i.pointer.primary_down()));
+        if let Some(held) = ui.ctx().data(|d| d.get_temp::<AltPress>(id)) {
+            if last_press.is_none() && down {
+                return true;
             }
-            let press = AltPress {
-                document_id: self.doc.id,
-                position: self.press_position(
-                    response,
-                    text_area,
-                    line_height,
-                    char_width,
-                    wrap_map,
-                ),
-            };
-            if down {
-                ui.ctx().data_mut(|d| d.insert_temp(id, press));
-            } else {
-                ui.ctx().data_mut(|d| d.remove::<AltPress>(id));
-                self.add_cursor_for_press(ui, press);
+            ui.ctx().data_mut(|d| d.remove::<AltPress>(id));
+            if release_first {
+                self.add_cursor_for_press(ui, held);
             }
-            return true;
+            if last_press.is_none() {
+                return true;
+            }
         }
-        let Some(press) = ui.ctx().data(|d| d.get_temp::<AltPress>(id)) else {
+        let Some((pos, modifiers)) = last_press else {
             return false;
         };
-        if down {
-            return true;
+        if !modifiers.matches_exact(Modifiers::ALT) || !press_landed_on(ui, response, pos) {
+            return false;
         }
-        ui.ctx().data_mut(|d| d.remove::<AltPress>(id));
-        if released {
+        let press = AltPress {
+            document_id: self.doc.id,
+            position: self.press_position(pos, text_area, line_height, char_width, wrap_map),
+        };
+        if down {
+            ui.ctx().data_mut(|d| d.insert_temp(id, press));
+        } else {
             self.add_cursor_for_press(ui, press);
         }
         true
     }
 
-    /// Returns the text position of this frame's interaction point, clamped
-    /// to the text, or `None` when the point is outside the text area.
+    /// Returns the text position of the screen position `pos`, clamped to
+    /// the text, or `None` when `pos` is outside the text area.
     fn press_position(
         &self,
-        response: &Response,
+        pos: Pos2,
         text_area: Rect,
         line_height: f32,
         char_width: f32,
         wrap_map: Option<&WrapMap>,
     ) -> Option<Position> {
-        let pos = response
-            .interact_pointer_pos()
-            .filter(|pos| text_area.contains(*pos))?;
+        if !text_area.contains(pos) {
+            return None;
+        }
         let mut cursor = Cursor::new();
         cursor.move_to(
             self.screen_to_position(pos, text_area, line_height, char_width, wrap_map),
@@ -130,15 +121,54 @@ impl<'a> EditorWidget<'a> {
     }
 }
 
+/// Reads the primary button events in `events`, in arrival order. Returns
+/// whether the first of them is a release, and the position and modifiers
+/// that the last press event carries, if there is one.
+fn primary_button_events(events: &[Event]) -> (bool, Option<(Pos2, Modifiers)>) {
+    let mut first_is_release = None;
+    let mut last_press = None;
+    for event in events {
+        if let Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        } = event
+        {
+            first_is_release.get_or_insert(!*pressed);
+            if *pressed {
+                last_press = Some((*pos, *modifiers));
+            }
+        }
+    }
+    (first_is_release == Some(true), last_press)
+}
+
+/// Returns true when a primary press at the screen position `pos` this frame
+/// landed on the widget of `response`: egui reports the widget as pressed or
+/// clicked, or `pos` lies in its interaction rectangle with no other layer
+/// above it there. egui reports neither for a press that shares its frame
+/// with an earlier release, so the position check covers that press.
+fn press_landed_on(ui: &Ui, response: &Response, pos: Pos2) -> bool {
+    response.is_pointer_button_down_on()
+        || response.clicked_by(PointerButton::Primary)
+        || (response.interact_rect.contains(pos)
+            && ui
+                .ctx()
+                .layer_id_at(pos)
+                .is_none_or(|layer| layer == response.layer_id))
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem;
 
-    use egui::{Event, Modifiers, Pos2};
+    use egui::{Event, Modifiers, Pos2, Rect};
     use rust_pad_core::cursor::{Cursor, Position};
     use rust_pad_core::document::Document;
 
     use super::super::test_harness::Harness;
+    use super::super::widget::SCROLLBAR_WIDTH;
     use crate::test_support::command_modifiers;
 
     const TEXT: &str = "one two three\nfour five six";
@@ -245,6 +275,37 @@ mod tests {
             Harness::press(pos, modifiers, false),
         ]);
         harness.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    }
+
+    fn harness_without_auto_focus(text: &str) -> Harness {
+        let mut harness = harness(text, false);
+        harness.auto_focus = false;
+        harness.frame(vec![]);
+        harness
+    }
+
+    fn focus_after_the_press_and_the_release(
+        harness: &mut Harness,
+        pos: Pos2,
+        modifiers: Modifiers,
+    ) -> [bool; 2] {
+        press_down(harness, pos, modifiers);
+        let after_the_press = harness.editor_has_focus();
+        harness.frame(vec![Harness::press(pos, modifiers, false)]);
+        let after_the_release = harness.editor_has_focus();
+        harness.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        [after_the_press, after_the_release]
+    }
+
+    fn dialog_focus_after_a_slow_press(harness: &mut Harness, modifiers: Modifiers) -> bool {
+        let pos = harness.point(0, 10);
+        press_down(harness, pos, modifiers);
+        harness.time += 1.0;
+        harness.frame(vec![]);
+        harness.focus_dialog();
+        harness.frame(vec![]);
+        release(harness, pos, modifiers);
+        harness.dialog_has_focus()
     }
 
     fn assert_a_modifier_change_mid_press_keeps_the_cursors(mid_press: Modifiers) {
@@ -436,14 +497,17 @@ mod tests {
     fn typing_after_alt_click_edits_every_cursor_and_undo_restores_them() {
         let mut harness = harness(LINK_LINE, false);
         click_at(&mut harness, 0, 4, Modifiers::ALT);
+        let undoable_after_the_click = harness.doc.history.can_undo();
 
         harness.frame(vec![Event::Text("X".into())]);
         let typed = harness.doc.buffer.to_string();
         harness.doc.undo();
 
+        assert!(!undoable_after_the_click);
         assert_eq!(typed, "Xsee Xhttps://example.com now");
         assert_eq!(harness.doc.buffer.to_string(), LINK_LINE);
         assert_eq!(cursor_state(&harness.doc), carets((0, 0), &[(0, 4)]));
+        assert!(!harness.doc.history.can_undo());
     }
 
     #[test]
@@ -541,6 +605,94 @@ mod tests {
         assert_eq!(
             cursor_state(&with_alt.doc),
             carets((0, 0), &[(0, 1), (0, 10)])
+        );
+    }
+
+    #[test]
+    fn an_alt_click_on_a_window_over_the_editor_adds_nothing() {
+        let mut uncovered = harness_with_a_secondary_at(TEXT, false, 1);
+        let mut covered = harness_with_a_secondary_at(TEXT, false, 1);
+        covered.dialog = Some(Rect::from_center_size(
+            covered.point(0, 10),
+            egui::vec2(80.0, 40.0),
+        ));
+        covered.frame(vec![]);
+
+        click_at(&mut uncovered, 0, 10, Modifiers::ALT);
+        click_at(&mut covered, 0, 10, Modifiers::ALT);
+
+        assert_eq!(
+            cursor_state(&uncovered.doc),
+            carets((0, 0), &[(0, 1), (0, 10)])
+        );
+        assert_eq!(cursor_state(&covered.doc), carets((0, 0), &[(0, 1)]));
+    }
+
+    #[test]
+    fn an_alt_click_takes_the_focus_as_a_plain_click_does() {
+        let mut plain = harness_without_auto_focus(TEXT);
+        let mut with_alt = harness_without_auto_focus(TEXT);
+        let pos = plain.point(0, 10);
+
+        let plain_focus = focus_after_the_press_and_the_release(&mut plain, pos, Modifiers::NONE);
+        let alt_focus = focus_after_the_press_and_the_release(&mut with_alt, pos, Modifiers::ALT);
+
+        assert_eq!(plain_focus, [false, true]);
+        assert_eq!(alt_focus, plain_focus);
+    }
+
+    #[test]
+    fn an_alt_click_on_the_scrollbar_leaves_the_focus_alone() {
+        let text = "line\n".repeat(60);
+        let mut plain = harness_without_auto_focus(&text);
+        let mut with_alt = harness_without_auto_focus(&text);
+        let track = Pos2::new(
+            plain.editor_rect.max.x - SCROLLBAR_WIDTH / 2.0,
+            plain.point(2, 0).y,
+        );
+
+        let plain_focus = focus_after_the_press_and_the_release(&mut plain, track, Modifiers::NONE);
+        let alt_focus = focus_after_the_press_and_the_release(&mut with_alt, track, Modifiers::ALT);
+
+        assert_eq!(plain_focus, [false, false]);
+        assert_eq!(alt_focus, plain_focus);
+    }
+
+    #[test]
+    fn focus_a_dialog_takes_during_an_alt_press_stays_with_the_dialog() {
+        let dialog = Rect::from_min_size(Pos2::new(600.0, 300.0), egui::vec2(100.0, 40.0));
+        let mut plain = harness_without_auto_focus(TEXT);
+        let mut with_alt = harness_without_auto_focus(TEXT);
+        plain.dialog = Some(dialog);
+        with_alt.dialog = Some(dialog);
+
+        let plain_kept = dialog_focus_after_a_slow_press(&mut plain, Modifiers::NONE);
+        let alt_kept = dialog_focus_after_a_slow_press(&mut with_alt, Modifiers::ALT);
+
+        assert!(plain_kept);
+        assert!(alt_kept);
+    }
+
+    #[test]
+    fn an_alt_press_batched_after_the_release_of_a_slow_alt_press_keeps_every_cursor() {
+        let mut harness = harness(TEXT, false);
+        click_at(&mut harness, 0, 1, Modifiers::ALT);
+        click_at(&mut harness, 1, 2, Modifiers::ALT);
+        let first_press = harness.point(0, 8);
+        let second_press = harness.point(1, 6);
+
+        press_down(&mut harness, first_press, Modifiers::ALT);
+        harness.time += 1.0;
+        harness.frame(vec![]);
+        harness.frame(vec![
+            Harness::press(first_press, Modifiers::ALT, false),
+            Harness::press(second_press, Modifiers::ALT, true),
+        ]);
+        release(&mut harness, second_press, Modifiers::ALT);
+
+        assert_eq!(
+            cursor_state(&harness.doc),
+            carets((0, 0), &[(0, 1), (1, 2), (0, 8), (1, 6)])
         );
     }
 
