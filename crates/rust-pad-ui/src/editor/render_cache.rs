@@ -633,4 +633,107 @@ mod tests {
         cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
         cache.prune(0, 10, 50); // should not panic
     }
+
+    // ── widest_row ────────────────────────────────────────────────
+
+    const WIDEST: f32 = 120.0;
+
+    fn cache_with_widest_row() -> RenderCache {
+        let mut cache = RenderCache::new();
+        cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+        cache.validate_badge_mode(false);
+        cache.insert(0, 42, test_galley());
+        cache.merge_widest_row(1, WIDEST);
+        cache
+    }
+
+    fn kept_width_is(cache: &RenderCache, width: f32) -> bool {
+        cache
+            .widest_row()
+            .is_some_and(|kept| (kept - width).abs() < f32::EPSILON)
+    }
+
+    #[test]
+    fn merge_widest_row_keeps_the_larger_width_within_one_version() {
+        let mut cache = RenderCache::new();
+
+        let first = cache.merge_widest_row(1, 10.0);
+        let narrower = cache.merge_widest_row(1, 5.0);
+
+        assert_eq!((first, narrower), (true, false));
+        assert!(kept_width_is(&cache, 10.0));
+    }
+
+    #[test]
+    fn merge_widest_row_replaces_the_width_on_a_new_content_version() {
+        let mut cache = RenderCache::new();
+        cache.merge_widest_row(1, 10.0);
+
+        let changed = cache.merge_widest_row(2, 5.0);
+
+        assert!(changed);
+        assert!(kept_width_is(&cache, 5.0));
+    }
+
+    #[test]
+    fn validate_with_unchanged_settings_keeps_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(2, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+        cache.validate_badge_mode(false);
+
+        assert!(kept_width_is(&cache, WIDEST));
+        assert!(cache.get(0, 42).is_some());
+    }
+
+    #[test]
+    fn validate_font_size_change_clears_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(1, 16.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+
+        assert_eq!(cache.widest_row(), None);
+    }
+
+    #[test]
+    fn validate_line_height_change_clears_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(1, 14.0, 22.4, SyntaxThemeHash(0), SyntaxNameHash(0));
+
+        assert_eq!(cache.widest_row(), None);
+    }
+
+    #[test]
+    fn validate_syntax_theme_change_clears_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(1, 14.0, 19.6, SyntaxThemeHash(7), SyntaxNameHash(0));
+
+        assert_eq!(cache.widest_row(), None);
+    }
+
+    #[test]
+    fn validate_syntax_name_change_clears_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(7));
+
+        assert_eq!(cache.widest_row(), None);
+    }
+
+    #[test]
+    fn validate_badge_mode_change_clears_the_rows_and_the_widest_row_both_ways() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate_badge_mode(true);
+        let after_on = (cache.widest_row(), cache.get(0, 42).is_none());
+        cache.insert(0, 42, test_galley());
+        cache.merge_widest_row(1, WIDEST);
+        cache.validate_badge_mode(false);
+        let after_off = (cache.widest_row(), cache.get(0, 42).is_none());
+
+        assert_eq!(after_on, (None, true));
+        assert_eq!(after_off, (None, true));
+    }
 }

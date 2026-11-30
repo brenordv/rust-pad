@@ -7,7 +7,7 @@ use egui::text::ByteIndex;
 use egui::{Color32, FontId, Pos2, Rect, Vec2};
 use rust_pad_core::encoding::LineEnding;
 
-use super::row_geometry::RowX;
+use super::row_geometry::{RowX, BADGE_CHAR_FACTOR};
 use super::widget::EditorWidget;
 use crate::app::resolved_theme::EolMarkerStyle;
 
@@ -180,7 +180,7 @@ impl<'a> EditorWidget<'a> {
         let color = self.theme.special_char_color;
         let text_y = line_y + Self::text_top_offset(painter, font_id, line_height);
         let badge_font = FontId::monospace(font_id.size * 0.7);
-        let badge_char_width = char_width * 0.7;
+        let badge_char_width = char_width * BADGE_CHAR_FACTOR;
 
         for (i, ch) in line_content.chars().enumerate() {
             let x = text_area.min.x + row_x.col_to_x(i, char_width) - scroll_x;

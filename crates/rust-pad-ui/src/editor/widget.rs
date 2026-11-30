@@ -15,7 +15,7 @@ use rust_pad_core::document::{Document, ScrollbarDrag};
 
 use super::painter::SyntaxHighlighter;
 use super::render_cache::get_render_cache;
-use super::row_geometry::RowX;
+use super::row_geometry::{RowX, BADGE_CHAR_FACTOR};
 use super::theme::EditorTheme;
 use super::wrap_map::WrapMap;
 
@@ -989,7 +989,7 @@ impl<'a> EditorWidget<'a> {
         occurrence_ranges: &[(usize, usize)],
         bracket_positions: &[(usize, usize)],
     ) {
-        let badge_char_width = char_width * 0.7;
+        let badge_char_width = char_width * BADGE_CHAR_FACTOR;
         let row_x = self.segment_row_x(ui.ctx(), font_id, char_width, info);
 
         self.render_occurrence_highlights(

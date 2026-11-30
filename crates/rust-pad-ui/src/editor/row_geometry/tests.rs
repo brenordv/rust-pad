@@ -1,8 +1,10 @@
 use egui::Color32;
 use rust_pad_config::AppConfig;
+use rust_pad_core::document::Document;
 
 use super::*;
 use crate::app::App;
+use crate::editor::EditorTheme;
 use crate::test_support::run_headless;
 
 pub(super) const EMOJI_ROW: &str = "ab\u{1F600}cd https://example.com/x tail";
@@ -39,6 +41,68 @@ fn advances(galley: &Galley) -> Vec<f32> {
 
 fn drawn(galley: &Arc<Galley>) -> RowX {
     RowX::drawn(RowEntry::new(Arc::clone(galley)))
+}
+
+fn document(text: &str) -> Document {
+    Document {
+        buffer: text.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn line_char_count_past_the_last_line_is_zero() {
+    let mut doc = document("abc\ndef");
+    let theme = EditorTheme::default();
+    let widget = EditorWidget::new(&mut doc, &theme, None);
+
+    let counts = [widget.line_char_count(1), widget.line_char_count(2)];
+
+    assert_eq!(counts, [3, 0]);
+}
+
+#[test]
+fn line_char_count_keeps_a_carriage_return_before_the_newline() {
+    let mut doc = document("ab\r\ncd");
+    let theme = EditorTheme::default();
+    let widget = EditorWidget::new(&mut doc, &theme, None);
+    assert_eq!(widget.doc.buffer.line_len_chars(0).unwrap(), 2);
+
+    let count = widget.line_char_count(0);
+
+    assert_eq!(count, 3);
+}
+
+#[test]
+fn row_galley_of_a_segment_with_no_key_is_laid_out_and_not_stored() {
+    let ctx = egui::Context::default();
+    let mut doc = document("abc");
+    let theme = EditorTheme::default();
+    let info = LineSegmentInfo {
+        line_y: 0.0,
+        content: "abc",
+        segment_char_start: 0,
+        segment_char_end: 3,
+        line_has_newline: false,
+        scroll_x: 0.0,
+        cache_line_idx: None,
+        full_line_for_highlight: None,
+        segment_byte_start: 0,
+    };
+    let mut pens = 0;
+
+    run_headless(&ctx, egui::RawInput::default(), |ui| {
+        let mut widget = EditorWidget::new(&mut doc, &theme, None);
+        pens = widget
+            .row_galley(ui.ctx(), &FontId::monospace(14.0), &info)
+            .pens
+            .len();
+    });
+
+    assert_eq!(pens, 4);
+    assert!(get_render_cache(&mut doc.render_cache)
+        .get(0, hash_str("abc"))
+        .is_none());
 }
 
 #[test]

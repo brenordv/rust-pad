@@ -17,7 +17,7 @@ use super::widget::{
 use super::wrap_map::WrapMap;
 
 /// Width of a special-character badge letter, as a fraction of the cell.
-const BADGE_CHAR_FACTOR: f32 = 0.7;
+pub(super) const BADGE_CHAR_FACTOR: f32 = 0.7;
 
 /// Cells of room kept after the widest drawn row, so the caret at its end
 /// can be scrolled into view.
@@ -164,6 +164,14 @@ struct RowSpan<'b> {
     last_segment: bool,
 }
 
+/// Counts the chars of the line `slice` without its trailing `'\n'`: the
+/// chars [`line_content_string`] copies, so a column bound counted here
+/// indexes into that copy. A `'\r'` before the `'\n'` stays counted;
+/// [`TextBuffer::line_len_chars`] drops it along with the `'\n'`.
+fn chars_without_newline(slice: RopeSlice<'_>) -> usize {
+    slice.len_chars() - usize::from(rope_slice_ends_with_newline(slice))
+}
+
 /// Returns where row `wrap_row` of logical line `line` sits in `buffer`, or
 /// `None` for a line past the last one. Without a wrap map the row is the
 /// whole line and `wrap_row` is ignored.
@@ -193,7 +201,7 @@ fn row_span<'b>(
             last_segment: true,
         });
     };
-    let total = slice.len_chars() - usize::from(rope_slice_ends_with_newline(slice));
+    let total = chars_without_newline(slice);
     let col_start = wrap_row.saturating_mul(wm.chars_per_visual_line).min(total);
     let col_end = col_start
         .saturating_add(wm.chars_per_visual_line)
@@ -290,11 +298,12 @@ impl RowText {
 }
 
 impl<'a> EditorWidget<'a> {
-    /// Returns the number of chars on logical line `line` without its
-    /// newline, 0 for a line past the last one.
+    /// Returns the number of chars on logical line `line` as
+    /// [`chars_without_newline`] counts them (a `'\r'` before the newline
+    /// counts), 0 for a line past the last one.
     pub(super) fn line_char_count(&self, line: usize) -> usize {
         match self.doc.buffer.line(line) {
-            Ok(slice) => slice.len_chars() - usize::from(rope_slice_ends_with_newline(slice)),
+            Ok(slice) => chars_without_newline(slice),
             // The buffer refuses only a line past the last one, which holds no
             // text.
             Err(_) => 0,
