@@ -504,6 +504,17 @@ impl<'a> EditorWidget<'a> {
                 wrap_map,
             );
         }
+        if self.take_add_cursor_click(
+            ui,
+            response,
+            layout.text_area,
+            layout.line_height,
+            layout.char_width,
+            wrap_map,
+        ) {
+            response.request_focus();
+            return;
+        }
         if !pointer_on_scrollbar
             && self.take_link_click(
                 ui,
@@ -944,7 +955,7 @@ impl<'a> EditorWidget<'a> {
     }
 
     /// Returns true if the given document position falls within any active selection.
-    fn is_position_in_selection(&self, pos: Position) -> bool {
+    pub(super) fn is_position_in_selection(&self, pos: Position) -> bool {
         use rust_pad_core::cursor::pos_to_char;
         let Ok(char_idx) = pos_to_char(&self.doc.buffer, pos) else {
             return false;

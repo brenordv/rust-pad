@@ -13,6 +13,9 @@
   copies the link exactly as the document has it, and a copy that fails is reported in Help → Problems.
 - **Pointing-hand cursor over links.** While Clickable links is on, holding Ctrl (Cmd on macOS) over a link shows
   the pointing hand, so you can see where a Ctrl+Click opens a link.
+- **Alt+Click adds a cursor.** Alt+Click (Option+Click on macOS) in the editor adds a cursor at the click and keeps
+  the cursors already there, whether Clickable links is on or off. On Linux, a desktop that moves windows with Alt
+  and the mouse can take the click first.
 
 ### Fixed
 - **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the

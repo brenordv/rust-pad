@@ -1,3 +1,4 @@
+mod add_cursor_click;
 mod input;
 mod links;
 mod painter;

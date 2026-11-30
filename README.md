@@ -43,7 +43,7 @@ simple, stable, and fast as possible.
 - **Find/Replace** with regex support and search across the current tab, all open tabs, or a folder on disk. It opens as a separate, draggable window that you can move anywhere, including outside the main window (on platforms without multi-window support it falls back to an in-app dialog). Non-modal, so editing stays enabled; it auto-focuses the find field on open, pre-fills it with the current single-line selection, scrolls the viewport to the active match, and offers a session search-history dropdown. Enter or `F3` jumps to the next match and `Shift+F3` to the previous, so you can cycle through occurrences from the keyboard
 - **Find All results panel**: the **Find All** button lists every match in a panel above the status bar. The Scope selector chooses the current tab, all open tabs, or a folder; in the Folder scope a **Choose Folder...** button picks the folder to search. Each result shows `location:line  text`; double-click a result to jump to it, opening the file first for folder matches. When a folder search hits a limit, the panel reports how many results were truncated and how many files were skipped
 - **Search in Folder**: search the contents of every text file under a folder without opening them. Right-click a folder (or the workspace root) in the sidebar, or a file tab, and choose "Search in Folder..."; or select the Folder scope in Find/Replace. The search runs off the UI thread, skips binary and oversized files and VCS metadata (`.git`, `.hg`, `.svn`), stays within the chosen folder (symlinks and junctions pointing outside it are not followed), and is bounded so a huge tree cannot hang the app
-- **Multi-cursor editing**: `Alt+Shift+Arrow` to add the cursors above/below (with shrink support), `Alt+Shift+Period` to select next occurrence
+- **Multi-cursor editing**: `Alt+Click` to add a cursor at the click (`Option+Click` on macOS), `Alt+Shift+Arrow` to add the cursors above/below (with shrink support), `Alt+Shift+Period` to select next occurrence
 - **Undo/Redo** with persistent history (survives application restart)
 - **Auto-indent**: pressing Enter inherits the leading whitespace from the current line
 - **Bracket matching**: highlights matching `()`, `[]`, `{}` pairs when the cursor is adjacent to a bracket
@@ -189,6 +189,7 @@ simple, stable, and fast as possible.
 
 | Shortcut         | Action                       |
 |------------------|------------------------------|
+| Alt+Click        | Add a cursor at the click    |
 | Alt+Shift+Up     | Add cursor above             |
 | Alt+Shift+Down   | Add cursor below             |
 | Alt+Shift+Period | Select next occurrence       |
@@ -426,6 +427,7 @@ platform too; see [Configuration](#configuration).
 |                                       | Windows                                        | macOS                                                              | Linux                                       |
 |---------------------------------------|------------------------------------------------|--------------------------------------------------------------------|---------------------------------------------|
 | Keyboard shortcuts                    | Ctrl, as listed                                | Ctrl or Cmd                                                        | Ctrl, as listed                             |
+| Adding a cursor with the mouse        | Alt+Click                                      | Option+Click                                                       | Alt+Click, unless the desktop moves windows with Alt and the mouse |
 | Quitting with unsaved changes         | Closing the window asks                        | Closing the window asks; quitting from the app menu (Cmd+Q) or the Dock doesn't | Closing the window asks          |
 | Single instance: "Open with"          | Opens in the running window                    | Finder's "Open With" doesn't reach the running window              | Opens in the running window                 |
 | Single instance: window comes forward | Yes, unless Windows refuses focus; then the taskbar button flashes | Yes                                            | Yes, except under Wayland                   |
@@ -439,6 +441,9 @@ Keyboard shortcuts: on macOS, Cmd works in place of Ctrl in every key combinatio
 [shortcut tables](#keyboard-shortcuts) list, except where macOS takes the combination first. Cmd+Tab
 switches apps, so use Ctrl+Tab for the next tab. On macOS a link opens with Cmd+Click, and holding Cmd
 over a link shows the pointing-hand cursor.
+
+Adding a cursor: on Linux, a desktop set to move windows with Alt and the mouse may take Alt+Click;
+change that setting or use Alt+Shift+Up/Down.
 
 Quitting: when rust-pad closes without asking, the changes the next start can't bring back, such as
 unsaved edits to a file you opened, are lost, and Help → Problems names up to five of the affected tabs. Logging off or shutting down doesn't ask on any platform.

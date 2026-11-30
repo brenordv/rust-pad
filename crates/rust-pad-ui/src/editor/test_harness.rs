@@ -8,7 +8,7 @@ use rust_pad_core::document::Document;
 
 use super::widget::{EditorWidget, SCROLLBAR_WIDTH, TEXT_LEFT_PADDING};
 use crate::editor::EditorTheme;
-use crate::test_support::{command_modifiers, run_headless_output};
+use crate::test_support::{command_modifiers, run_headless, run_headless_output};
 
 const SCREEN_HEIGHT: f32 = 400.0;
 
@@ -28,7 +28,7 @@ pub(super) struct Harness {
     pub(super) special_chars: bool,
     pub(super) modal_dialog_open: bool,
     screen: Rect,
-    time: f64,
+    pub(super) time: f64,
     pub(super) editor_rect: Rect,
 }
 
@@ -99,6 +99,13 @@ impl Harness {
         }
     }
 
+    /// Runs one pass with `events` that draws nothing, so the editor gets no
+    /// response that frame.
+    pub(super) fn frame_without_editor(&mut self, events: Vec<Event>) {
+        let raw = self.raw(events);
+        run_headless(&self.ctx, raw, |_| {});
+    }
+
     fn frame_shapes(&mut self) -> Vec<Shape> {
         let raw = self.raw(vec![]);
         let output = run_headless_output(&self.ctx, raw, |ui| {
@@ -148,7 +155,7 @@ impl Harness {
         )
     }
 
-    fn press(pos: Pos2, modifiers: Modifiers, pressed: bool) -> Event {
+    pub(super) fn press(pos: Pos2, modifiers: Modifiers, pressed: bool) -> Event {
         Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
