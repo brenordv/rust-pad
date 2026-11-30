@@ -51,24 +51,26 @@ impl<'a> EditorWidget<'a> {
         wrap_map: Option<&WrapMap>,
     ) -> bool {
         let id = response.id;
-        let ((release_first, last_press), down) =
-            ui.input(|i| (primary_button_events(&i.events), i.pointer.primary_down()));
+        let (buttons, down) =
+            ui.input(|i| (ButtonEvents::read(&i.events), i.pointer.primary_down()));
         if let Some(held) = ui.ctx().data(|d| d.get_temp::<AltPress>(id)) {
-            if last_press.is_none() && down {
+            if buttons.last_press.is_none() && down {
                 return true;
             }
             ui.ctx().data_mut(|d| d.remove::<AltPress>(id));
-            if release_first {
+            if buttons.release_first {
                 self.add_cursor_for_press(ui, held);
             }
-            if last_press.is_none() {
+            if buttons.last_press.is_none() {
                 return true;
             }
         }
-        let Some((pos, modifiers)) = last_press else {
+        let Some((pos, modifiers)) = buttons.last_press else {
             return false;
         };
-        if !modifiers.matches_exact(Modifiers::ALT) || !press_landed_on(ui, response, pos) {
+        if !modifiers.matches_exact(Modifiers::ALT)
+            || !press_landed_on(ui, response, pos, buttons.release_before_last_press)
+        {
             return false;
         }
         let press = AltPress {
@@ -121,42 +123,68 @@ impl<'a> EditorWidget<'a> {
     }
 }
 
-/// Reads the primary button events in `events`, in arrival order. Returns
-/// whether the first of them is a release, and the position and modifiers
-/// that the last press event carries, if there is one.
-fn primary_button_events(events: &[Event]) -> (bool, Option<(Pos2, Modifiers)>) {
-    let mut first_is_release = None;
-    let mut last_press = None;
-    for event in events {
-        if let Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers,
-        } = event
-        {
-            first_is_release.get_or_insert(!*pressed);
-            if *pressed {
-                last_press = Some((*pos, *modifiers));
-            }
-        }
-    }
-    (first_is_release == Some(true), last_press)
+/// What one frame's pointer button events say about the primary button, read
+/// in arrival order.
+struct ButtonEvents {
+    /// The first primary button event is a release.
+    release_first: bool,
+    /// The position and modifiers that the last primary press event carries.
+    last_press: Option<(Pos2, Modifiers)>,
+    /// A release of any button arrived before the last primary press.
+    release_before_last_press: bool,
 }
 
-/// Returns true when a primary press at the screen position `pos` this frame
-/// landed on the widget of `response`: egui reports the widget as pressed or
-/// clicked, or `pos` lies in its interaction rectangle with no other layer
-/// above it there. egui reports neither for a press that shares its frame
-/// with an earlier release, so the position check covers that press.
-fn press_landed_on(ui: &Ui, response: &Response, pos: Pos2) -> bool {
-    response.is_pointer_button_down_on()
-        || response.clicked_by(PointerButton::Primary)
-        || (response.interact_rect.contains(pos)
+impl ButtonEvents {
+    fn read(events: &[Event]) -> Self {
+        let mut first_primary_is_release = None;
+        let mut last_press = None;
+        let mut release_seen = false;
+        let mut release_before_last_press = false;
+        for event in events {
+            let Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            } = event
+            else {
+                continue;
+            };
+            if *button == PointerButton::Primary {
+                first_primary_is_release.get_or_insert(!*pressed);
+                if *pressed {
+                    last_press = Some((*pos, *modifiers));
+                    release_before_last_press = release_seen;
+                }
+            }
+            if !*pressed {
+                release_seen = true;
+            }
+        }
+        Self {
+            release_first: first_primary_is_release == Some(true),
+            last_press,
+            release_before_last_press,
+        }
+    }
+}
+
+/// Returns true when the frame's last primary press, at the screen position
+/// `pos`, landed on the widget of `response`. egui's pressed and clicked
+/// flags decide, unless a release of any button arrived earlier in the frame
+/// (`release_before`): egui then clears the pressed flag, and the clicked
+/// flag can belong to the earlier press, so the press counts only when `pos`
+/// lies in the widget's interaction rectangle with no other layer above it.
+fn press_landed_on(ui: &Ui, response: &Response, pos: Pos2, release_before: bool) -> bool {
+    if release_before {
+        response.interact_rect.contains(pos)
             && ui
                 .ctx()
                 .layer_id_at(pos)
-                .is_none_or(|layer| layer == response.layer_id))
+                .is_none_or(|layer| layer == response.layer_id)
+    } else {
+        response.is_pointer_button_down_on() || response.clicked_by(PointerButton::Primary)
+    }
 }
 
 #[cfg(test)]
@@ -626,6 +654,49 @@ mod tests {
             carets((0, 0), &[(0, 1), (0, 10)])
         );
         assert_eq!(cursor_state(&covered.doc), carets((0, 0), &[(0, 1)]));
+    }
+
+    #[test]
+    fn an_alt_press_on_a_window_resize_edge_over_the_editor_adds_nothing() {
+        let mut harness = harness_with_a_secondary_at(TEXT, false, 1);
+        harness.window = Some(Rect::from_min_size(
+            Pos2::new(300.0, 0.0),
+            egui::vec2(200.0, 120.0),
+        ));
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+        let before = harness.window_rect;
+        let edge = Pos2::new(before.min.x - 1.5, before.center().y);
+        let dragged_to = edge - egui::vec2(20.0, 0.0);
+
+        press_down(&mut harness, edge, Modifiers::ALT);
+        harness.frame(vec![Event::PointerMoved(dragged_to)]);
+        release(&mut harness, dragged_to, Modifiers::ALT);
+
+        assert!(harness.window_rect.min.x < before.min.x);
+        assert_eq!(cursor_state(&harness.doc), carets((0, 0), &[(0, 1)]));
+    }
+
+    #[test]
+    fn an_alt_press_batched_after_a_click_on_the_editor_does_not_reuse_the_click() {
+        let mut harness = harness(TEXT, false);
+        harness.dialog = Some(Rect::from_center_size(
+            harness.point(0, 10),
+            egui::vec2(80.0, 40.0),
+        ));
+        harness.frame(vec![]);
+        let on_the_text = harness.point(0, 1);
+        let on_the_dialog = harness.point(0, 10);
+
+        press_down(&mut harness, on_the_text, Modifiers::NONE);
+        harness.frame(vec![
+            Harness::press(on_the_text, Modifiers::NONE, false),
+            Event::ModifiersChanged(Modifiers::ALT),
+            Harness::press(on_the_dialog, Modifiers::ALT, true),
+        ]);
+        release(&mut harness, on_the_dialog, Modifiers::ALT);
+
+        assert!(harness.doc.secondary_cursors.is_empty());
     }
 
     #[test]

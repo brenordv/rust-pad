@@ -15,6 +15,7 @@ use crate::test_support::{command_modifiers, run_headless, run_headless_output};
 const SCREEN_HEIGHT: f32 = 400.0;
 const DIALOG_AREA: &str = "harness dialog";
 const DIALOG_FIELD: &str = "harness dialog field";
+const WINDOW_TITLE: &str = "harness window";
 
 struct FrameReport {
     activated: Option<String>,
@@ -35,6 +36,10 @@ pub(super) struct Harness {
     /// When set, each frame also draws a dialog stand-in: an area of its own
     /// over this screen rectangle, filled by one clickable, focusable field.
     pub(super) dialog: Option<Rect>,
+    /// When set, each frame also draws a resizable `egui::Window` that
+    /// starts at this screen rectangle; `window_rect` reports where it is.
+    pub(super) window: Option<Rect>,
+    pub(super) window_rect: Rect,
     screen: Rect,
     pub(super) time: f64,
     pub(super) editor_rect: Rect,
@@ -62,6 +67,8 @@ impl Harness {
             modal_dialog_open: false,
             auto_focus: true,
             dialog: None,
+            window: None,
+            window_rect: Rect::NOTHING,
             screen: Rect::from_min_size(Pos2::ZERO, egui::vec2(screen_width, SCREEN_HEIGHT)),
             time: 0.0,
             editor_rect: Rect::NOTHING,
@@ -93,6 +100,7 @@ impl Harness {
         let mut right_clicked = None;
         let mut editor_rect = Rect::NOTHING;
         let mut editor_id = Id::NULL;
+        let mut window_rect = Rect::NOTHING;
         let output = run_headless_output(&self.ctx, raw, |ui| {
             let mut editor = EditorWidget::new(&mut self.doc, &self.theme, None);
             editor.show_line_numbers = self.line_numbers;
@@ -114,9 +122,19 @@ impl Harness {
                         ui.interact(field, Id::new(DIALOG_FIELD), Sense::click());
                     });
             }
+            if let Some(rect) = self.window {
+                let shown = egui::Window::new(WINDOW_TITLE)
+                    .default_rect(rect)
+                    .resizable(true)
+                    .show(ui.ctx(), |ui| ui.label(WINDOW_TITLE));
+                if let Some(shown) = shown {
+                    window_rect = shown.response.rect;
+                }
+            }
         });
         self.editor_rect = editor_rect;
         self.editor_id = editor_id;
+        self.window_rect = window_rect;
         FrameReport {
             activated,
             right_clicked,
