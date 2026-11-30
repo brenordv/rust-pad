@@ -4,6 +4,8 @@
 //! special characters, word-wrap) and implements the main `show()` method that egui
 //! calls each frame.
 
+use std::sync::Arc;
+
 use egui::{
     text::LayoutJob, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, TextFormat, Ui, Vec2,
 };
@@ -12,7 +14,8 @@ use rust_pad_core::cursor::Position;
 use rust_pad_core::document::{Document, ScrollbarDrag};
 
 use super::painter::SyntaxHighlighter;
-use super::render_cache::{get_render_cache, hash_str, SyntaxNameHash, SyntaxThemeHash};
+use super::render_cache::get_render_cache;
+use super::row_geometry::RowX;
 use super::theme::EditorTheme;
 use super::wrap_map::WrapMap;
 
@@ -30,7 +33,7 @@ pub(super) fn line_content_string(slice: ropey::RopeSlice<'_>) -> String {
 }
 
 /// Returns true if a `RopeSlice` ends with a newline character.
-fn rope_slice_ends_with_newline(slice: ropey::RopeSlice<'_>) -> bool {
+pub(super) fn rope_slice_ends_with_newline(slice: ropey::RopeSlice<'_>) -> bool {
     let n = slice.len_chars();
     n > 0 && slice.char(n - 1) == '\n'
 }
@@ -54,40 +57,39 @@ pub(super) const TEXT_LEFT_PADDING: f32 = 6.0;
 /// Per-segment rendering parameters shared between wrapped and non-wrapped paths.
 pub(super) struct LineSegmentInfo<'a> {
     /// Y position of this line/segment on screen.
-    line_y: f32,
+    pub(super) line_y: f32,
     /// The visible text content (full line for non-wrapped, segment for wrapped).
-    content: &'a str,
+    pub(super) content: &'a str,
     /// Document char offset where this segment starts.
     pub(super) segment_char_start: usize,
     /// Document char offset where this segment ends.
     pub(super) segment_char_end: usize,
     /// Whether the logical line ends with a newline.
-    line_has_newline: bool,
+    pub(super) line_has_newline: bool,
     /// Horizontal scroll offset (0.0 for wrapped mode).
     pub(super) scroll_x: f32,
     /// When `Some(idx)`, enables galley caching for this line index.
-    cache_line_idx: Option<usize>,
+    pub(super) cache_line_idx: Option<usize>,
     /// Full logical line content for syntax highlighting context (wrapped mode only).
     /// When set, the highlighter processes the full line and clips to this segment.
-    full_line_for_highlight: Option<&'a str>,
+    pub(super) full_line_for_highlight: Option<&'a str>,
     /// Byte offset of this segment within `full_line_for_highlight`.
-    segment_byte_start: usize,
+    pub(super) segment_byte_start: usize,
 }
 
-struct FrameLayout {
-    font_id: FontId,
-    effective_font_size: f32,
-    line_height: f32,
-    char_width: f32,
+pub(super) struct FrameLayout {
+    pub(super) font_id: FontId,
+    pub(super) line_height: f32,
+    pub(super) char_width: f32,
     gutter_width: f32,
-    text_area: Rect,
+    pub(super) text_area: Rect,
     gutter_rect: Rect,
     vscroll_width: f32,
-    hscroll_height: f32,
+    pub(super) hscroll_height: f32,
     needs_vscroll: bool,
     needs_hscroll: bool,
     content_width: f32,
-    visible_lines: usize,
+    pub(super) visible_lines: usize,
     max_scroll_y: f32,
 }
 
@@ -234,7 +236,7 @@ impl<'a> EditorWidget<'a> {
             pointer_on_scrollbar,
         );
         self.handle_focus_and_keyboard(ui, &response, wrap_map.as_ref());
-        self.follow_cursor(cursor_pos_before, &layout, wrap_map.as_ref());
+        self.follow_cursor(ui.ctx(), cursor_pos_before, &layout, wrap_map.as_ref());
 
         if self.word_wrap && self.doc.content_version != version_before_input {
             wrap_map = self.rebuild_wrap_map(rect, &layout);
@@ -310,6 +312,7 @@ impl<'a> EditorWidget<'a> {
         let effective_font_size = self.theme.font_size * self.doc.zoom_level;
         let font_id = FontId::monospace(effective_font_size);
         let line_height = effective_font_size * self.theme.line_height_factor;
+        self.validate_render_cache(effective_font_size, line_height);
         let char_width = self.measure_char_width(ui, &font_id);
         let gutter_width = self.compute_gutter_width(ui, &font_id);
         let total_lines = self.doc.buffer.len_lines();
@@ -320,7 +323,8 @@ impl<'a> EditorWidget<'a> {
         } else {
             self.compute_max_line_chars(total_lines)
         };
-        let content_width = max_line_chars as f32 * char_width;
+        let content_width =
+            (max_line_chars as f32 * char_width).max(self.drawn_content_width(char_width));
         let content_height = total_visual_lines as f32 * line_height;
 
         let (needs_vscroll, needs_hscroll) = Self::determine_scrollbar_need(
@@ -347,7 +351,6 @@ impl<'a> EditorWidget<'a> {
 
         FrameLayout {
             font_id,
-            effective_font_size,
             line_height,
             char_width,
             gutter_width,
@@ -495,40 +498,17 @@ impl<'a> EditorWidget<'a> {
         pointer_on_scrollbar: bool,
     ) {
         if !pointer_on_scrollbar {
-            self.set_link_hover_cursor(
-                ui,
-                response,
-                layout.text_area,
-                layout.line_height,
-                layout.char_width,
-                wrap_map,
-            );
+            self.set_link_hover_cursor(ui, response, layout, wrap_map);
         }
         let clicked_or_drag_started =
             !pointer_on_scrollbar && (response.clicked() || response.drag_started());
-        if self.take_add_cursor_click(
-            ui,
-            response,
-            layout.text_area,
-            layout.line_height,
-            layout.char_width,
-            wrap_map,
-        ) {
+        if self.take_add_cursor_click(ui, response, layout, wrap_map) {
             if clicked_or_drag_started {
                 response.request_focus();
             }
             return;
         }
-        if !pointer_on_scrollbar
-            && self.take_link_click(
-                ui,
-                response,
-                layout.text_area,
-                layout.line_height,
-                layout.char_width,
-                wrap_map,
-            )
-        {
+        if !pointer_on_scrollbar && self.take_link_click(ui, response, layout, wrap_map) {
             return;
         }
         if clicked_or_drag_started {
@@ -543,22 +523,10 @@ impl<'a> EditorWidget<'a> {
         }
         // Right-click: position cursor if clicking outside existing selection
         if response.secondary_clicked() && !pointer_on_scrollbar {
-            self.record_right_clicked_link(
-                response,
-                layout.text_area,
-                layout.line_height,
-                layout.char_width,
-                wrap_map,
-            );
+            self.record_right_clicked_link(ui, response, layout, wrap_map);
             if let Some(pos) = response.interact_pointer_pos() {
                 if layout.text_area.contains(pos) {
-                    let click_pos = self.screen_to_position(
-                        pos,
-                        layout.text_area,
-                        layout.line_height,
-                        layout.char_width,
-                        wrap_map,
-                    );
+                    let click_pos = self.screen_to_position(ui.ctx(), pos, layout, wrap_map);
                     if !self.is_position_in_selection(click_pos) {
                         self.doc.clear_secondary_cursors();
                         self.doc.cursor.clear_selection();
@@ -587,13 +555,7 @@ impl<'a> EditorWidget<'a> {
         if pos.x < layout.text_area.min.x {
             return;
         }
-        let click_pos = self.screen_to_position(
-            pos,
-            layout.text_area,
-            layout.line_height,
-            layout.char_width,
-            wrap_map,
-        );
+        let click_pos = self.screen_to_position(ui.ctx(), pos, layout, wrap_map);
         let shift = ui.input(|i| i.modifiers.shift);
         self.apply_click_selection(click_pos, shift, response.clicked());
     }
@@ -633,13 +595,7 @@ impl<'a> EditorWidget<'a> {
             return;
         }
         self.doc.cursor.start_selection();
-        let drag_pos = self.screen_to_position(
-            pos,
-            layout.text_area,
-            layout.line_height,
-            layout.char_width,
-            wrap_map,
-        );
+        let drag_pos = self.screen_to_position(ui.ctx(), pos, layout, wrap_map);
         self.doc.cursor.move_to(drag_pos, &self.doc.buffer);
     }
 
@@ -691,6 +647,7 @@ impl<'a> EditorWidget<'a> {
 
     fn follow_cursor(
         &mut self,
+        ctx: &egui::Context,
         cursor_pos_before: Position,
         layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
@@ -699,12 +656,7 @@ impl<'a> EditorWidget<'a> {
             self.doc.cursor.position != cursor_pos_before || self.doc.scroll_to_cursor;
         self.doc.scroll_to_cursor = false;
         if cursor_moved {
-            self.ensure_cursor_visible(
-                layout.visible_lines,
-                layout.text_area.width(),
-                layout.char_width,
-                wrap_map,
-            );
+            self.ensure_cursor_visible(ctx, layout, wrap_map);
         }
     }
 
@@ -736,30 +688,6 @@ impl<'a> EditorWidget<'a> {
                 .map(|pair| [(pair.open, pair.open + 1), (pair.close, pair.close + 1)])
                 .unwrap_or_default()
         };
-
-        {
-            // Hash the active colour theme + the resolved syntax-language name
-            // so the galley cache invalidates whenever either changes. Hashing
-            // the language *name* (not the file path) avoids spuriously clearing
-            // the cache on renames that don't change the detected grammar
-            // (e.g. `notes.md` → `daily.md`).
-            let syntax_path = self.syntax_path();
-            let (syntax_theme_hash, syntax_name_hash) = match self.highlighter {
-                Some(h) => (
-                    SyntaxThemeHash(hash_str(h.current_theme())),
-                    SyntaxNameHash(hash_str(&h.detect_syntax(syntax_path.as_deref()).name)),
-                ),
-                None => (SyntaxThemeHash(0), SyntaxNameHash(0)),
-            };
-            let cache = get_render_cache(&mut self.doc.render_cache);
-            cache.validate(
-                self.doc.content_version,
-                layout.effective_font_size,
-                layout.line_height,
-                syntax_theme_hash,
-                syntax_name_hash,
-            );
-        }
 
         self.collect_link_ranges(
             wrap_map,
@@ -799,9 +727,7 @@ impl<'a> EditorWidget<'a> {
                 ui,
                 painter,
                 response,
-                &layout.text_area,
-                layout.line_height,
-                layout.char_width,
+                layout,
                 first_visual,
                 last_visual,
                 Some(wm),
@@ -834,13 +760,12 @@ impl<'a> EditorWidget<'a> {
                 ui,
                 painter,
                 response,
-                &layout.text_area,
-                layout.line_height,
-                layout.char_width,
+                layout,
                 first_visible_line,
                 last_visible_line,
                 None,
             );
+            self.measure_widest_rows(ui.ctx(), layout, total_lines);
             (first_visible_line, last_visible_line.saturating_sub(1))
         };
 
@@ -912,7 +837,10 @@ impl<'a> EditorWidget<'a> {
         if self.word_wrap {
             self.doc.scroll_x = 0.0;
         } else {
-            let max_scroll_x = (layout.content_width - layout.text_area.width()).max(0.0);
+            let content_width = layout
+                .content_width
+                .max(self.drawn_content_width(layout.char_width));
+            let max_scroll_x = (content_width - layout.text_area.width()).max(0.0);
             self.doc.scroll_x = self.doc.scroll_x.clamp(0.0, max_scroll_x);
         }
     }
@@ -1042,7 +970,11 @@ impl<'a> EditorWidget<'a> {
 
     /// Renders a single line segment: occurrence/selection highlights, text, and special chars.
     ///
-    /// Shared between the wrapped and non-wrapped rendering paths.
+    /// The text is drawn as the segment's galley, or char by char on badge
+    /// cells when special characters are shown and it holds a badge char,
+    /// and every highlight, underline and overlay takes its x from that same
+    /// row geometry. Shared between the wrapped and non-wrapped rendering
+    /// paths.
     #[allow(clippy::too_many_arguments)]
     fn render_line_segment(
         &mut self,
@@ -1058,16 +990,7 @@ impl<'a> EditorWidget<'a> {
         bracket_positions: &[(usize, usize)],
     ) {
         let badge_char_width = char_width * 0.7;
-        let has_badges = self.show_special_chars && Self::line_has_badges(info.content);
-        let x_positions = if has_badges {
-            Some(Self::compute_x_positions(
-                info.content,
-                char_width,
-                badge_char_width,
-            ))
-        } else {
-            None
-        };
+        let row_x = self.segment_row_x(ui.ctx(), font_id, char_width, info);
 
         self.render_occurrence_highlights(
             painter,
@@ -1076,7 +999,7 @@ impl<'a> EditorWidget<'a> {
             text_area,
             info,
             occurrence_ranges,
-            x_positions.as_deref(),
+            &row_x,
         );
 
         self.render_bracket_highlights(
@@ -1086,7 +1009,7 @@ impl<'a> EditorWidget<'a> {
             text_area,
             info,
             bracket_positions,
-            x_positions.as_deref(),
+            &row_x,
         );
 
         self.render_selection_highlights(
@@ -1097,38 +1020,30 @@ impl<'a> EditorWidget<'a> {
             text_area,
             info,
             all_selection_ranges,
-            x_positions.as_deref(),
+            &row_x,
         );
 
-        let render_content = info.content.replace('\t', " ");
-
-        if has_badges {
-            self.render_text_with_badges(
-                painter,
-                font_id,
-                line_height,
-                char_width,
-                text_area,
-                info,
-                x_positions.as_deref().unwrap_or_default(),
-                &render_content,
-            );
-        } else {
-            let text_x = text_area.min.x - info.scroll_x;
-            let text_pos = Pos2::new(
-                text_x,
-                info.line_y + Self::text_top_offset(painter, font_id, line_height),
-            );
-            self.render_highlighted_text(
-                ui,
-                painter,
-                font_id,
-                text_pos,
-                &render_content,
-                info.cache_line_idx,
-                info.full_line_for_highlight,
-                info.segment_byte_start,
-            );
+        match &row_x {
+            RowX::Drawn { galley, .. } => {
+                let text_pos = Pos2::new(
+                    text_area.min.x - info.scroll_x,
+                    info.line_y + Self::text_top_offset(painter, font_id, line_height),
+                );
+                painter.galley(text_pos, Arc::clone(galley), Color32::WHITE);
+            }
+            RowX::Badges(positions) => {
+                let render_content = info.content.replace('\t', " ");
+                self.render_text_with_badges(
+                    painter,
+                    font_id,
+                    line_height,
+                    char_width,
+                    text_area,
+                    info,
+                    positions,
+                    &render_content,
+                );
+            }
         }
 
         if !self.link_ranges.is_empty() {
@@ -1136,14 +1051,7 @@ impl<'a> EditorWidget<'a> {
             let underline_y =
                 (info.line_y + Self::text_top_offset(painter, font_id, line_height) + row_height)
                     .min(info.line_y + line_height);
-            self.render_link_underlines(
-                painter,
-                text_area,
-                info,
-                char_width,
-                x_positions.as_deref(),
-                underline_y,
-            );
+            self.render_link_underlines(painter, text_area, info, char_width, &row_x, underline_y);
         }
 
         if self.show_special_chars {
@@ -1162,12 +1070,13 @@ impl<'a> EditorWidget<'a> {
                 info.content,
                 info.scroll_x,
                 eol,
-                x_positions.as_deref(),
+                &row_x,
             );
         }
     }
 
-    /// Draws occurrence-highlight rectangles for search matches within a segment.
+    /// Draws occurrence-highlight rectangles for search matches within a
+    /// segment, between the x positions `row_x` gives their columns.
     #[allow(clippy::too_many_arguments)]
     fn render_occurrence_highlights(
         &self,
@@ -1177,17 +1086,16 @@ impl<'a> EditorWidget<'a> {
         text_area: &Rect,
         info: &LineSegmentInfo<'_>,
         occurrence_ranges: &[(usize, usize)],
-        x_positions: Option<&[f32]>,
+        row_x: &RowX,
     ) {
         let seg_len = info.segment_char_end - info.segment_char_start;
         for &(occ_start, occ_end) in occurrence_ranges {
             if occ_start < info.segment_char_end && occ_end > info.segment_char_start {
                 let col_start = occ_start.saturating_sub(info.segment_char_start);
                 let col_end = occ_end.saturating_sub(info.segment_char_start).min(seg_len);
-                let x_start = text_area.min.x + Self::col_to_x(x_positions, col_start, char_width)
-                    - info.scroll_x;
-                let x_end = text_area.min.x + Self::col_to_x(x_positions, col_end, char_width)
-                    - info.scroll_x;
+                let x_start =
+                    text_area.min.x + row_x.col_to_x(col_start, char_width) - info.scroll_x;
+                let x_end = text_area.min.x + row_x.col_to_x(col_end, char_width) - info.scroll_x;
                 let occ_rect = Rect::from_min_max(
                     Pos2::new(x_start.max(text_area.min.x), info.line_y),
                     Pos2::new(x_end.min(text_area.max.x), info.line_y + line_height),
@@ -1197,7 +1105,8 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Draws bracket-highlight rectangles for matched bracket positions within a segment.
+    /// Draws bracket-highlight rectangles for matched bracket positions within
+    /// a segment, between the x positions `row_x` gives their columns.
     #[allow(clippy::too_many_arguments)]
     fn render_bracket_highlights(
         &self,
@@ -1207,17 +1116,16 @@ impl<'a> EditorWidget<'a> {
         text_area: &Rect,
         info: &LineSegmentInfo<'_>,
         bracket_positions: &[(usize, usize)],
-        x_positions: Option<&[f32]>,
+        row_x: &RowX,
     ) {
         let seg_len = info.segment_char_end - info.segment_char_start;
         for &(br_start, br_end) in bracket_positions {
             if br_start < info.segment_char_end && br_end > info.segment_char_start {
                 let col_start = br_start.saturating_sub(info.segment_char_start);
                 let col_end = br_end.saturating_sub(info.segment_char_start).min(seg_len);
-                let x_start = text_area.min.x + Self::col_to_x(x_positions, col_start, char_width)
-                    - info.scroll_x;
-                let x_end = text_area.min.x + Self::col_to_x(x_positions, col_end, char_width)
-                    - info.scroll_x;
+                let x_start =
+                    text_area.min.x + row_x.col_to_x(col_start, char_width) - info.scroll_x;
+                let x_end = text_area.min.x + row_x.col_to_x(col_end, char_width) - info.scroll_x;
                 let br_rect = Rect::from_min_max(
                     Pos2::new(x_start.max(text_area.min.x), info.line_y),
                     Pos2::new(x_end.min(text_area.max.x), info.line_y + line_height),
@@ -1227,7 +1135,8 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Draws selection-highlight rectangles for all cursors within a segment.
+    /// Draws selection-highlight rectangles for all cursors within a segment,
+    /// between the x positions `row_x` gives their columns.
     #[allow(clippy::too_many_arguments)]
     fn render_selection_highlights(
         &self,
@@ -1238,7 +1147,7 @@ impl<'a> EditorWidget<'a> {
         text_area: &Rect,
         info: &LineSegmentInfo<'_>,
         all_selection_ranges: &[(usize, usize)],
-        x_positions: Option<&[f32]>,
+        row_x: &RowX,
     ) {
         let seg_len = info.segment_char_end - info.segment_char_start;
         for &(sel_start, sel_end) in all_selection_ranges {
@@ -1250,20 +1159,17 @@ impl<'a> EditorWidget<'a> {
                     seg_len + 1
                 };
 
-                let sel_x_start = text_area.min.x
-                    + Self::col_to_x(x_positions, sel_col_start, char_width)
-                    - info.scroll_x;
-                let mut sel_x_end = text_area.min.x
-                    + Self::col_to_x(x_positions, sel_col_end, char_width)
-                    - info.scroll_x;
+                let sel_x_start =
+                    text_area.min.x + row_x.col_to_x(sel_col_start, char_width) - info.scroll_x;
+                let mut sel_x_end =
+                    text_area.min.x + row_x.col_to_x(sel_col_end, char_width) - info.scroll_x;
 
                 if self.show_special_chars
                     && sel_end > info.segment_char_end
                     && info.line_has_newline
                 {
-                    let text_end_x = text_area.min.x
-                        + Self::col_to_x(x_positions, seg_len, char_width)
-                        - info.scroll_x;
+                    let text_end_x =
+                        text_area.min.x + row_x.col_to_x(seg_len, char_width) - info.scroll_x;
                     let eol_w =
                         self.eol_marker_width(self.doc.line_ending, char_width, badge_char_width);
                     sel_x_end = sel_x_end.max(text_end_x + eol_w);
@@ -1313,95 +1219,11 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Renders text with syntax highlighting and optional galley caching.
-    ///
-    /// When `full_line_for_highlight` is provided (wrapped mode), the full
-    /// logical line is highlighted for correct syntax context, then the
-    /// LayoutJob is clipped to the segment's byte range.
-    #[allow(clippy::too_many_arguments)]
-    fn render_highlighted_text(
-        &mut self,
-        ui: &mut Ui,
-        painter: &egui::Painter,
-        font_id: &FontId,
-        text_pos: Pos2,
-        render_content: &str,
-        cache_line_idx: Option<usize>,
-        full_line_for_highlight: Option<&str>,
-        segment_byte_start: usize,
-    ) {
-        let text_color = self.theme.text_color;
-
-        let Some(highlighter) = &self.highlighter else {
-            painter.text(
-                text_pos,
-                egui::Align2::LEFT_TOP,
-                render_content,
-                font_id.clone(),
-                text_color,
-            );
-            return;
-        };
-
-        // Try galley cache.
-        let content_hash = hash_str(render_content);
-        if let Some(line_idx) = cache_line_idx {
-            let cached = {
-                let cache = get_render_cache(&mut self.doc.render_cache);
-                cache.get(line_idx, content_hash)
-            };
-            if let Some(galley) = cached {
-                painter.galley(text_pos, galley, Color32::WHITE);
-                return;
-            }
-        }
-
-        // Highlight the line.
-        let syntax = highlighter.detect_syntax(self.syntax_path().as_deref());
-        let Some(mut hl) = highlighter.create_highlighter(syntax) else {
-            painter.text(
-                text_pos,
-                egui::Align2::LEFT_TOP,
-                render_content,
-                font_id.clone(),
-                text_color,
-            );
-            return;
-        };
-
-        let galley = if let Some(full_line) = full_line_for_highlight {
-            // Wrapped mode: highlight the full logical line for correct syntax
-            // context, then clip the resulting spans to this segment's range.
-            let full_with_nl = format!("{full_line}\n");
-            let spans = highlighter.highlight_line_spans(&full_with_nl, syntax, &mut hl);
-            let segment_byte_end = segment_byte_start + render_content.len();
-            let job = Self::build_clipped_layout_job(
-                &spans,
-                segment_byte_start,
-                segment_byte_end,
-                font_id,
-            );
-            ui.fonts_mut(|f| f.layout_job(job))
-        } else {
-            // Non-wrapped: highlight just this line directly.
-            let line_with_nl = format!("{render_content}\n");
-            let job = highlighter.highlight_line(&line_with_nl, syntax, &mut hl, font_id);
-            ui.fonts_mut(|f| f.layout_job(job))
-        };
-
-        if let Some(line_idx) = cache_line_idx {
-            let cache = get_render_cache(&mut self.doc.render_cache);
-            cache.insert(line_idx, content_hash, galley.clone());
-        }
-
-        painter.galley(text_pos, galley, Color32::WHITE);
-    }
-
     /// Builds a `LayoutJob` from highlighted spans clipped to a byte sub-range.
     ///
     /// Walks the spans (which cover the full line), accumulates byte offsets,
     /// and includes only the portions that overlap `[byte_start, byte_end)`.
-    fn build_clipped_layout_job(
+    pub(super) fn build_clipped_layout_job(
         spans: &[(Color32, String)],
         byte_start: usize,
         byte_end: usize,
@@ -1562,32 +1384,14 @@ impl<'a> EditorWidget<'a> {
                 true,
             );
 
-            let line_content = self
-                .doc
-                .buffer
-                .line(line_idx)
-                .map(line_content_string)
-                .unwrap_or_default();
-
-            let line_start_char = self.doc.buffer.line_to_char(line_idx).unwrap_or(0);
-            let line_char_len = self.doc.buffer.line_len_chars(line_idx).unwrap_or(0);
-            let line_has_newline = self
-                .doc
-                .buffer
-                .line(line_idx)
-                .map(rope_slice_ends_with_newline)
-                .unwrap_or(false);
-
+            let Some(row) = self.row_text(line_idx, 0, None) else {
+                // A line past the last one holds no text to draw.
+                continue;
+            };
             let info = LineSegmentInfo {
                 line_y,
-                content: &line_content,
-                segment_char_start: line_start_char,
-                segment_char_end: line_start_char + line_char_len,
-                line_has_newline,
                 scroll_x,
-                cache_line_idx: Some(line_idx),
-                full_line_for_highlight: None,
-                segment_byte_start: 0,
+                ..row.segment_info()
             };
 
             self.render_line_segment(
@@ -1605,35 +1409,25 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Returns the visual line and x position for a cursor at the given logical position.
-    fn cursor_screen_coords(
-        &self,
+    /// Returns the screen x of a caret at the given logical position, on the
+    /// row geometry its row is drawn with.
+    fn cursor_screen_x(
+        &mut self,
+        ctx: &egui::Context,
         cursor_line: usize,
         cursor_col: usize,
-        text_area: &Rect,
-        char_width: f32,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
-    ) -> (usize, f32) {
-        let line_content = self
-            .doc
-            .buffer
-            .line(cursor_line)
-            .map(line_content_string)
-            .unwrap_or_default();
-
+    ) -> f32 {
         if let Some(wm) = wrap_map {
             let (vl, vc) = wm.caret_visual_position(cursor_line, cursor_col);
-            let lchars: Vec<char> = line_content.chars().collect();
-            let ws = (vl - wm.logical_to_visual(cursor_line)) * wm.chars_per_visual_line;
-            let we = (ws + wm.chars_per_visual_line).min(lchars.len());
-            let seg: String = lchars[ws..we].iter().collect();
-            let x = text_area.min.x + self.col_to_x_badge_aware(&seg, vc, char_width);
-            (vl, x)
+            let wrap_row = vl.saturating_sub(wm.logical_to_visual(cursor_line));
+            let row_x = self.row_x_at(ctx, layout, cursor_line, wrap_row, Some(wm));
+            layout.text_area.min.x + row_x.col_to_x(vc, layout.char_width)
         } else {
-            let x = text_area.min.x
-                + self.col_to_x_badge_aware(&line_content, cursor_col, char_width)
-                - self.doc.scroll_x;
-            (cursor_line, x)
+            let row_x = self.row_x_at(ctx, layout, cursor_line, 0, None);
+            layout.text_area.min.x + row_x.col_to_x(cursor_col, layout.char_width)
+                - self.doc.scroll_x
         }
     }
 
@@ -1645,15 +1439,17 @@ impl<'a> EditorWidget<'a> {
     }
 
     /// Renders all cursors (primary + secondary) with blink and activity reset.
+    ///
+    /// A cursor whose visual line is outside `first_visible..last_visible` is
+    /// skipped before its x is looked up; the others are drawn at the x their
+    /// row's geometry gives their column.
     #[allow(clippy::too_many_arguments)]
     fn render_cursors(
-        &self,
+        &mut self,
         ui: &Ui,
         painter: &egui::Painter,
         response: &Response,
-        text_area: &Rect,
-        line_height: f32,
-        char_width: f32,
+        layout: &FrameLayout,
         first_visible: usize,
         last_visible: usize,
         wrap_map: Option<&WrapMap>,
@@ -1664,6 +1460,8 @@ impl<'a> EditorWidget<'a> {
             return;
         }
 
+        let text_area = &layout.text_area;
+        let line_height = layout.line_height;
         let text_painter = painter.with_clip_rect(*text_area);
         let secondary_cursor_color = self.theme.secondary_cursor_color;
 
@@ -1681,14 +1479,15 @@ impl<'a> EditorWidget<'a> {
         .collect();
 
         for (cursor_line, cursor_col, is_primary) in all_cursors {
-            let (visual_line, cursor_x) =
-                self.cursor_screen_coords(cursor_line, cursor_col, text_area, char_width, wrap_map);
-
-            let in_view = visual_line >= first_visible
-                && visual_line < last_visible
-                && cursor_x >= text_area.min.x
-                && cursor_x <= text_area.max.x;
-            if !in_view {
+            let visual_line = wrap_map.map_or(cursor_line, |wm| {
+                wm.caret_visual_position(cursor_line, cursor_col).0
+            });
+            if visual_line < first_visible || visual_line >= last_visible {
+                continue;
+            }
+            let cursor_x =
+                self.cursor_screen_x(ui.ctx(), cursor_line, cursor_col, layout, wrap_map);
+            if cursor_x < text_area.min.x || cursor_x > text_area.max.x {
                 continue;
             }
 
@@ -1737,9 +1536,10 @@ impl<'a> EditorWidget<'a> {
             }
 
             let (logical_line, wrap_row) = wm.visual_to_logical(visual_line);
-            if logical_line >= self.doc.buffer.len_lines() {
+            let Some(row) = self.row_text(logical_line, wrap_row, Some(wm)) else {
+                // A line past the last one holds no text to draw.
                 continue;
-            }
+            };
 
             let is_first_row = wrap_row == 0;
 
@@ -1761,57 +1561,9 @@ impl<'a> EditorWidget<'a> {
                 is_first_row,
             );
 
-            // Extract the portion of this logical line for this wrap row
-            let line_content = self
-                .doc
-                .buffer
-                .line(logical_line)
-                .map(line_content_string)
-                .unwrap_or_default();
-
-            let total_chars = line_content.chars().count();
-            let col_start = wrap_row * wm.chars_per_visual_line;
-            let col_end = (col_start + wm.chars_per_visual_line).min(total_chars);
-            let byte_start = line_content
-                .char_indices()
-                .nth(col_start)
-                .map(|(i, _)| i)
-                .unwrap_or(line_content.len());
-            let byte_end = line_content
-                .char_indices()
-                .nth(col_end)
-                .map(|(i, _)| i)
-                .unwrap_or(line_content.len());
-            let segment = &line_content[byte_start..byte_end];
-
-            let line_start_char = self.doc.buffer.line_to_char(logical_line).unwrap_or(0);
-            let is_last_segment = col_end == total_chars;
-            let line_has_newline = is_last_segment
-                && self
-                    .doc
-                    .buffer
-                    .line(logical_line)
-                    .map(rope_slice_ends_with_newline)
-                    .unwrap_or(false);
-
-            // Use visual_line as cache key for wrapped segments.
-            // Content-hash validation keeps this correct across edits.
-            let cache_line_idx = Some(visual_line);
-
-            // Tab-replace the full line for highlighting context (tabs are
-            // 1 byte → 1 byte so byte offsets are preserved).
-            let full_line_replaced = line_content.replace('\t', " ");
-
             let info = LineSegmentInfo {
                 line_y,
-                content: segment,
-                segment_char_start: line_start_char + col_start,
-                segment_char_end: line_start_char + col_end,
-                line_has_newline,
-                scroll_x: 0.0,
-                cache_line_idx,
-                full_line_for_highlight: Some(&full_line_replaced),
-                segment_byte_start: byte_start,
+                ..row.segment_info()
             };
 
             self.render_line_segment(
@@ -1829,86 +1581,55 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Resolves a relative x position to a column index, accounting for
-    /// special-char badges when enabled.
-    fn x_to_col_badge_aware(&self, segment: &str, relative_x: f32, char_width: f32) -> usize {
-        if self.show_special_chars && Self::line_has_badges(segment) {
-            let bcw = char_width * 0.7;
-            let xp = Self::compute_x_positions(segment, char_width, bcw);
-            Self::x_to_col(&xp, relative_x)
-        } else {
-            (relative_x / char_width).round().max(0.0) as usize
-        }
-    }
-
-    /// Resolves a column index to an x offset, accounting for special-char
-    /// badges when enabled.
-    fn col_to_x_badge_aware(&self, line_content: &str, col: usize, char_width: f32) -> f32 {
-        if self.show_special_chars && Self::line_has_badges(line_content) {
-            let bcw = char_width * 0.7;
-            let xp = Self::compute_x_positions(line_content, char_width, bcw);
-            Self::col_to_x(Some(&xp), col, char_width)
-        } else {
-            col as f32 * char_width
-        }
-    }
-
-    /// Converts screen position to document position.
-    /// When a `WrapMap` is provided, uses wrapped coordinates.
+    /// Converts screen position to document position, mapping x on the row
+    /// geometry the row is drawn with. When a `WrapMap` is provided, uses
+    /// wrapped coordinates. The column is not clamped to the line.
     pub(super) fn screen_to_position(
-        &self,
+        &mut self,
+        ctx: &egui::Context,
         screen_pos: Pos2,
-        text_area: Rect,
-        line_height: f32,
-        char_width: f32,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
     ) -> Position {
+        let text_area = layout.text_area;
         let relative_y = screen_pos.y - text_area.min.y;
 
         if let Some(wm) = wrap_map {
-            let visual_line = ((relative_y / line_height) + self.doc.scroll_y) as usize;
+            let visual_line = ((relative_y / layout.line_height) + self.doc.scroll_y) as usize;
             let (logical_line, wrap_row) = wm.visual_to_logical(visual_line);
             let relative_x = screen_pos.x - text_area.min.x;
 
-            let lc = self
-                .doc
-                .buffer
-                .line(logical_line)
-                .map(line_content_string)
-                .unwrap_or_default();
-            let lchars: Vec<char> = lc.chars().collect();
+            let line_chars = self.line_char_count(logical_line);
             let cs = wrap_row * wm.chars_per_visual_line;
-            if cs >= lchars.len() {
-                return Position::new(logical_line, lchars.len());
+            if cs >= line_chars {
+                return Position::new(logical_line, line_chars);
             }
-            let ce = (cs + wm.chars_per_visual_line).min(lchars.len());
-            let seg: String = lchars[cs..ce].iter().collect();
-            let visual_col = self.x_to_col_badge_aware(&seg, relative_x, char_width);
-            let logical_col = wrap_row * wm.chars_per_visual_line + visual_col;
-            Position::new(logical_line, logical_col)
+            let visual_col = self
+                .row_x_at(ctx, layout, logical_line, wrap_row, Some(wm))
+                .x_to_col(relative_x, layout.char_width);
+            Position::new(logical_line, cs + visual_col)
         } else {
-            let line = ((relative_y / line_height) + self.doc.scroll_y) as usize;
+            let line = ((relative_y / layout.line_height) + self.doc.scroll_y) as usize;
             let relative_x = screen_pos.x - text_area.min.x + self.doc.scroll_x;
-            let lc = self
-                .doc
-                .buffer
-                .line(line)
-                .map(line_content_string)
-                .unwrap_or_default();
-            let col = self.x_to_col_badge_aware(&lc, relative_x, char_width);
+            let col = self
+                .row_x_at(ctx, layout, line, 0, None)
+                .x_to_col(relative_x, layout.char_width);
             Position::new(line, col)
         }
     }
 
-    /// Ensures the cursor is visible by adjusting scroll.
-    /// When a `WrapMap` is provided, uses wrapped visual coordinates.
+    /// Ensures the cursor is visible by adjusting scroll, measuring the
+    /// caret's x on the row geometry its row is drawn with. When a `WrapMap`
+    /// is provided, uses wrapped visual coordinates.
     fn ensure_cursor_visible(
         &mut self,
-        visible_lines: usize,
-        text_width: f32,
-        char_width: f32,
+        ctx: &egui::Context,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
     ) {
+        let visible_lines = layout.visible_lines;
+        let text_width = layout.text_area.width();
+        let char_width = layout.char_width;
         let margin = 2.0;
 
         // Vertical scroll: in wrap mode use the visual line, otherwise the logical line.
@@ -1931,13 +1652,10 @@ impl<'a> EditorWidget<'a> {
         if wrap_map.is_some() {
             self.doc.scroll_x = 0.0;
         } else {
-            let lc = self
-                .doc
-                .buffer
-                .line(self.doc.cursor.position.line)
-                .map(line_content_string)
-                .unwrap_or_default();
-            let cursor_x = self.col_to_x_badge_aware(&lc, self.doc.cursor.position.col, char_width);
+            let caret = self.doc.cursor.position;
+            let cursor_x = self
+                .row_x_at(ctx, layout, caret.line, 0, None)
+                .col_to_x(caret.col, char_width);
             let scroll_margin = char_width * 4.0;
             if cursor_x < self.doc.scroll_x + scroll_margin {
                 self.doc.scroll_x = (cursor_x - scroll_margin).max(0.0);
@@ -2196,6 +1914,32 @@ mod tests {
 
     // ── ensure_cursor_visible ──────────────────────────────────────
 
+    /// Runs `act` in one headless pass on a widget over `doc` with line
+    /// numbers off, with the pass's context and the layout `compute_layout`
+    /// gives a rect whose text area is `cols` cells wide and `rows` lines
+    /// high.
+    fn with_frame_layout(
+        doc: &mut Document,
+        cols: f32,
+        rows: f32,
+        wrap_map: Option<&WrapMap>,
+        mut act: impl FnMut(&mut EditorWidget<'_>, &egui::Context, &FrameLayout),
+    ) {
+        let ctx = egui::Context::default();
+        let theme = EditorTheme::default();
+        run_headless(&ctx, egui::RawInput::default(), |ui| {
+            let mut widget = EditorWidget::new(&mut *doc, &theme, None);
+            widget.show_line_numbers = false;
+            let cell = widget.measure_char_width(ui, &FontId::monospace(theme.font_size));
+            let size = Vec2::new(
+                TEXT_LEFT_PADDING + cols * cell,
+                rows * theme.font_size * theme.line_height_factor,
+            );
+            let layout = widget.compute_layout(ui, Rect::from_min_size(Pos2::ZERO, size), wrap_map);
+            act(&mut widget, ui.ctx(), &layout);
+        });
+    }
+
     #[test]
     fn ensure_cursor_visible_scrolls_down() {
         let mut doc = Document {
@@ -2204,10 +1948,10 @@ mod tests {
             ..Default::default()
         };
         doc.cursor.position = Position::new(9, 0);
-        let theme = EditorTheme::default();
-        let mut widget = EditorWidget::new(&mut doc, &theme, None);
-        widget.ensure_cursor_visible(5, 100.0, 10.0, None);
-        assert!(widget.doc.scroll_y > 0.0);
+        with_frame_layout(&mut doc, 10.0, 5.0, None, |widget, ctx, layout| {
+            widget.ensure_cursor_visible(ctx, layout, None);
+            assert!(widget.doc.scroll_y > 0.0);
+        });
     }
 
     #[test]
@@ -2218,10 +1962,10 @@ mod tests {
             ..Default::default()
         };
         doc.cursor.position = Position::new(0, 0);
-        let theme = EditorTheme::default();
-        let mut widget = EditorWidget::new(&mut doc, &theme, None);
-        widget.ensure_cursor_visible(5, 100.0, 10.0, None);
-        assert!(widget.doc.scroll_y < 5.0);
+        with_frame_layout(&mut doc, 10.0, 5.0, None, |widget, ctx, layout| {
+            widget.ensure_cursor_visible(ctx, layout, None);
+            assert!(widget.doc.scroll_y < 5.0);
+        });
     }
 
     #[test]
@@ -2232,12 +1976,10 @@ mod tests {
             ..Default::default()
         };
         doc.cursor.position = Position::new(0, 25);
-        let theme = EditorTheme::default();
-        let char_width = 10.0;
-        let text_width = 100.0; // only 10 chars visible
-        let mut widget = EditorWidget::new(&mut doc, &theme, None);
-        widget.ensure_cursor_visible(10, text_width, char_width, None);
-        assert!(widget.doc.scroll_x > 0.0);
+        with_frame_layout(&mut doc, 10.0, 10.0, None, |widget, ctx, layout| {
+            widget.ensure_cursor_visible(ctx, layout, None);
+            assert!(widget.doc.scroll_x > 0.0);
+        });
     }
 
     #[test]
@@ -2248,10 +1990,10 @@ mod tests {
             ..Default::default()
         };
         doc.cursor.position = Position::new(0, 0);
-        let theme = EditorTheme::default();
-        let mut widget = EditorWidget::new(&mut doc, &theme, None);
-        widget.ensure_cursor_visible(10, 200.0, 10.0, None);
-        assert!(widget.doc.scroll_x < 100.0);
+        with_frame_layout(&mut doc, 20.0, 10.0, None, |widget, ctx, layout| {
+            widget.ensure_cursor_visible(ctx, layout, None);
+            assert!(widget.doc.scroll_x < 100.0);
+        });
     }
 
     #[test]
@@ -2261,71 +2003,11 @@ mod tests {
             scroll_x: 50.0,
             ..Default::default()
         };
-        let theme = EditorTheme::default();
         let wm = WrapMap::build(&doc, 5);
-        let mut widget = EditorWidget::new(&mut doc, &theme, None);
-        widget.ensure_cursor_visible(10, 200.0, 10.0, Some(&wm));
-        assert!((widget.doc.scroll_x - 0.0).abs() < f32::EPSILON);
-    }
-
-    // ── x_to_col_badge_aware ───────────────────────────────────────
-
-    #[test]
-    fn x_to_col_normal_text() {
-        let mut doc = Document::default();
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-        let col = widget.x_to_col_badge_aware("hello", 25.0, 10.0);
-        // 25.0 / 10.0 = 2.5 → rounds to 3
-        assert_eq!(col, 3);
-    }
-
-    #[test]
-    fn x_to_col_at_start() {
-        let mut doc = Document::default();
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-        let col = widget.x_to_col_badge_aware("hello", 0.0, 10.0);
-        assert_eq!(col, 0);
-    }
-
-    #[test]
-    fn x_to_col_beyond_end() {
-        let mut doc = Document::default();
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-        let col = widget.x_to_col_badge_aware("hi", 100.0, 10.0);
-        // Returns unclamped column (cursor clamping happens at a higher level)
-        assert_eq!(col, 10);
-    }
-
-    #[test]
-    fn x_to_col_negative() {
-        let mut doc = Document::default();
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-        let col = widget.x_to_col_badge_aware("hello", -5.0, 10.0);
-        assert_eq!(col, 0);
-    }
-
-    // ── col_to_x_badge_aware ───────────────────────────────────────
-
-    #[test]
-    fn col_to_x_normal_text() {
-        let mut doc = Document::default();
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-        let x = widget.col_to_x_badge_aware("hello", 3, 10.0);
-        assert!((x - 30.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn col_to_x_at_zero() {
-        let mut doc = Document::default();
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-        let x = widget.col_to_x_badge_aware("hello", 0, 10.0);
-        assert!((x - 0.0).abs() < f32::EPSILON);
+        with_frame_layout(&mut doc, 20.0, 10.0, Some(&wm), |widget, ctx, layout| {
+            widget.ensure_cursor_visible(ctx, layout, Some(&wm));
+            assert!((widget.doc.scroll_x - 0.0).abs() < f32::EPSILON);
+        });
     }
 
     // ── EditorWidget construction ──────────────────────────────────
@@ -2535,6 +2217,15 @@ mod tests {
         });
     }
 
+    /// The screen point `cells` cells right of the text area's left edge and
+    /// `lines` lines below its top.
+    fn text_point(layout: &FrameLayout, cells: f32, lines: f32) -> Pos2 {
+        Pos2::new(
+            layout.text_area.min.x + cells * layout.char_width,
+            layout.text_area.min.y + lines * layout.line_height,
+        )
+    }
+
     #[test]
     fn screen_to_position_basic() {
         let mut doc = Document {
@@ -2543,22 +2234,11 @@ mod tests {
             scroll_x: 0.0,
             ..Default::default()
         };
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-
-        let text_area = Rect::from_min_max(Pos2::new(50.0, 0.0), Pos2::new(500.0, 200.0));
-        let char_width = 10.0;
-        let line_height = 20.0;
-
-        let pos = widget.screen_to_position(
-            Pos2::new(50.0, 5.0),
-            text_area,
-            line_height,
-            char_width,
-            None,
-        );
-        assert_eq!(pos.line, 0);
-        assert_eq!(pos.col, 0);
+        with_frame_layout(&mut doc, 45.0, 10.0, None, |widget, ctx, layout| {
+            let pos = widget.screen_to_position(ctx, text_point(layout, 0.0, 0.25), layout, None);
+            assert_eq!(pos.line, 0);
+            assert_eq!(pos.col, 0);
+        });
     }
 
     #[test]
@@ -2569,22 +2249,11 @@ mod tests {
             scroll_x: 0.0,
             ..Default::default()
         };
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-
-        let text_area = Rect::from_min_max(Pos2::new(50.0, 0.0), Pos2::new(500.0, 200.0));
-        let char_width = 10.0;
-        let line_height = 20.0;
-
-        let pos = widget.screen_to_position(
-            Pos2::new(80.0, 25.0),
-            text_area,
-            line_height,
-            char_width,
-            None,
-        );
-        assert_eq!(pos.line, 1);
-        assert_eq!(pos.col, 3); // (80 - 50) / 10 = 3
+        with_frame_layout(&mut doc, 45.0, 10.0, None, |widget, ctx, layout| {
+            let pos = widget.screen_to_position(ctx, text_point(layout, 3.0, 1.25), layout, None);
+            assert_eq!(pos.line, 1);
+            assert_eq!(pos.col, 3);
+        });
     }
 
     #[test]
@@ -2594,14 +2263,11 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-
-        let text_area = Rect::from_min_max(Pos2::new(50.0, 0.0), Pos2::new(500.0, 200.0));
-
         // screen_to_position doesn't clamp; cursor clamping happens elsewhere
-        let pos = widget.screen_to_position(Pos2::new(50.0, 500.0), text_area, 20.0, 10.0, None);
-        assert!(pos.line > 1);
+        with_frame_layout(&mut doc, 45.0, 10.0, None, |widget, ctx, layout| {
+            let pos = widget.screen_to_position(ctx, text_point(layout, 0.0, 25.0), layout, None);
+            assert!(pos.line > 1);
+        });
     }
 
     // ── screen_to_position (wrapped) ─────────────────────────────────
@@ -2613,14 +2279,13 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let text_area = Rect::from_min_max(Pos2::new(50.0, 0.0), Pos2::new(500.0, 200.0));
         let wm = WrapMap::build(&doc, 40);
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-
-        let pos = widget.screen_to_position(Pos2::new(60.0, 5.0), text_area, 20.0, 10.0, Some(&wm));
-        assert_eq!(pos.line, 0);
-        assert_eq!(pos.col, 0);
+        with_frame_layout(&mut doc, 45.0, 10.0, Some(&wm), |widget, ctx, layout| {
+            let pos =
+                widget.screen_to_position(ctx, text_point(layout, 1.0, 0.25), layout, Some(&wm));
+            assert_eq!(pos.line, 0);
+            assert_eq!(pos.col, 0);
+        });
     }
 
     #[test]
@@ -2632,15 +2297,13 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let text_area = Rect::from_min_max(Pos2::new(50.0, 0.0), Pos2::new(500.0, 200.0));
         let wm = WrapMap::build(&doc, 10);
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-
         // Click way below; should not panic.
-        let pos =
-            widget.screen_to_position(Pos2::new(60.0, 500.0), text_area, 20.0, 10.0, Some(&wm));
-        assert_eq!(pos.col, 0);
+        with_frame_layout(&mut doc, 45.0, 10.0, Some(&wm), |widget, ctx, layout| {
+            let pos =
+                widget.screen_to_position(ctx, text_point(layout, 1.0, 25.0), layout, Some(&wm));
+            assert_eq!(pos.col, 0);
+        });
     }
 
     #[test]
@@ -2650,16 +2313,14 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let text_area = Rect::from_min_max(Pos2::new(50.0, 0.0), Pos2::new(500.0, 200.0));
         let wm = WrapMap::build(&doc, 40);
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-
-        // Click on the empty middle line (visual line 1, y = 25.0 with line_height = 20).
-        let pos =
-            widget.screen_to_position(Pos2::new(80.0, 25.0), text_area, 20.0, 10.0, Some(&wm));
-        assert_eq!(pos.line, 1);
-        assert_eq!(pos.col, 0);
+        // Click on the empty middle line (visual line 1).
+        with_frame_layout(&mut doc, 45.0, 10.0, Some(&wm), |widget, ctx, layout| {
+            let pos =
+                widget.screen_to_position(ctx, text_point(layout, 3.0, 1.25), layout, Some(&wm));
+            assert_eq!(pos.line, 1);
+            assert_eq!(pos.col, 0);
+        });
     }
 
     #[test]
@@ -2669,16 +2330,14 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let text_area = Rect::from_min_max(Pos2::new(50.0, 0.0), Pos2::new(500.0, 200.0));
         let wm = WrapMap::build(&doc, 10);
-        let theme = EditorTheme::default();
-        let widget = EditorWidget::new(&mut doc, &theme, None);
-
         // Click on second visual row (wrap_row=1), col 3.
-        let pos =
-            widget.screen_to_position(Pos2::new(80.0, 25.0), text_area, 20.0, 10.0, Some(&wm));
-        assert_eq!(pos.line, 0);
-        assert_eq!(pos.col, 13); // wrap_row(1) * 10 + 3
+        with_frame_layout(&mut doc, 45.0, 10.0, Some(&wm), |widget, ctx, layout| {
+            let pos =
+                widget.screen_to_position(ctx, text_point(layout, 3.0, 1.25), layout, Some(&wm));
+            assert_eq!(pos.line, 0);
+            assert_eq!(pos.col, 13); // wrap_row(1) * 10 + 3
+        });
     }
 
     // ── is_position_in_selection ─────────────────────────────────────

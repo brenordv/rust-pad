@@ -13,7 +13,8 @@ use rust_pad_core::buffer::TextBuffer;
 use rust_pad_core::links::{find_links, link_at};
 
 use super::render_cache::get_render_cache;
-use super::widget::{line_content_string, EditorWidget, LineSegmentInfo};
+use super::row_geometry::RowX;
+use super::widget::{line_content_string, EditorWidget, FrameLayout, LineSegmentInfo};
 use super::wrap_map::WrapMap;
 
 /// Underline thickness in logical pixels.
@@ -92,8 +93,9 @@ impl<'a> EditorWidget<'a> {
     }
 
     /// Draws a one-pixel underline in the theme's link color under each part
-    /// of a link that falls inside this segment, at `underline_y`. X positions
-    /// are clamped to the text area, so a link wrapped over several rows is
+    /// of a link that falls inside this segment, at `underline_y`, between
+    /// the x positions `row_x` gives the link's columns. X positions are
+    /// clamped to the text area, so a link wrapped over several rows is
     /// underlined on each of them and nothing is drawn over the gutter.
     pub(super) fn render_link_underlines(
         &self,
@@ -101,7 +103,7 @@ impl<'a> EditorWidget<'a> {
         text_area: &Rect,
         info: &LineSegmentInfo<'_>,
         char_width: f32,
-        x_positions: Option<&[f32]>,
+        row_x: &RowX,
         underline_y: f32,
     ) {
         if underline_y < text_area.min.y || underline_y > text_area.max.y {
@@ -117,10 +119,8 @@ impl<'a> EditorWidget<'a> {
             let col_end = link_end
                 .saturating_sub(info.segment_char_start)
                 .min(seg_len);
-            let x_start = text_area.min.x + Self::col_to_x(x_positions, col_start, char_width)
-                - info.scroll_x;
-            let x_end =
-                text_area.min.x + Self::col_to_x(x_positions, col_end, char_width) - info.scroll_x;
+            let x_start = text_area.min.x + row_x.col_to_x(col_start, char_width) - info.scroll_x;
+            let x_end = text_area.min.x + row_x.col_to_x(col_end, char_width) - info.scroll_x;
             let x_start = x_start.max(text_area.min.x);
             let x_end = x_end.min(text_area.max.x);
             if x_start < x_end {
@@ -147,9 +147,7 @@ impl<'a> EditorWidget<'a> {
         &mut self,
         ui: &Ui,
         response: &Response,
-        text_area: Rect,
-        line_height: f32,
-        char_width: f32,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
     ) -> bool {
         if !response.clicked_by(PointerButton::Primary)
@@ -162,7 +160,7 @@ impl<'a> EditorWidget<'a> {
         let Some(pos) = response.interact_pointer_pos() else {
             return false;
         };
-        match self.link_under_pointer(pos, text_area, line_height, char_width, wrap_map) {
+        match self.link_under_pointer(ui.ctx(), pos, layout, wrap_map) {
             Some(url) => {
                 self.activated_link = Some(url);
                 true
@@ -175,12 +173,10 @@ impl<'a> EditorWidget<'a> {
     /// click at the same spot would open: only Ctrl (Cmd on macOS) held, no
     /// drag in progress, and [`Self::link_under_pointer`] finds a link there.
     pub(super) fn set_link_hover_cursor(
-        &self,
+        &mut self,
         ui: &Ui,
         response: &Response,
-        text_area: Rect,
-        line_height: f32,
-        char_width: f32,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
     ) {
         if response.dragged() || !ui.input(|i| i.modifiers.command_only()) {
@@ -190,7 +186,7 @@ impl<'a> EditorWidget<'a> {
             return;
         };
         if self
-            .link_under_pointer(pos, text_area, line_height, char_width, wrap_map)
+            .link_under_pointer(ui.ctx(), pos, layout, wrap_map)
             .is_some()
         {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -201,42 +197,45 @@ impl<'a> EditorWidget<'a> {
     /// at this frame's interaction position, `None` when it finds nothing.
     pub(super) fn record_right_clicked_link(
         &mut self,
+        ui: &Ui,
         response: &Response,
-        text_area: Rect,
-        line_height: f32,
-        char_width: f32,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
     ) {
-        self.right_clicked_link = response.interact_pointer_pos().and_then(|pos| {
-            self.link_under_pointer(pos, text_area, line_height, char_width, wrap_map)
-        });
+        self.right_clicked_link = match response.interact_pointer_pos() {
+            Some(pos) => self.link_under_pointer(ui.ctx(), pos, layout, wrap_map),
+            None => None,
+        };
     }
 
     /// Returns the link under the screen position `pos`, or `None` when
     /// `clickable_links` is off, a modal dialog is open, or the position is
     /// outside the text area (the gutter or a scrollbar strip), below the
-    /// last row, in a wrapped row's right margin, or not on a link.
+    /// last row, in a wrapped row's right margin, or not on a link. The
+    /// column under `pos` comes from [`Self::screen_to_position`], on the
+    /// row geometry the row is drawn with.
     ///
     /// On a full wrapped row the caret column at the row's end is also the
     /// next row's first char, so a click there returns the link that holds
     /// the row's last char: neither a link that starts on the next row nor
     /// one that ends just before that char opens from there.
     fn link_under_pointer(
-        &self,
+        &mut self,
+        ctx: &egui::Context,
         pos: Pos2,
-        text_area: Rect,
-        line_height: f32,
-        char_width: f32,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
     ) -> Option<String> {
+        let text_area: Rect = layout.text_area;
         if !self.clickable_links || self.modal_dialog_open || !text_area.contains(pos) {
             return None;
         }
-        let visual_line = ((pos.y - text_area.min.y) / line_height + self.doc.scroll_y) as usize;
+        let visual_line =
+            ((pos.y - text_area.min.y) / layout.line_height + self.doc.scroll_y) as usize;
         if wrap_map.is_some_and(|wm| visual_line >= wm.total_visual_lines) {
             return None;
         }
-        let click = self.screen_to_position(pos, text_area, line_height, char_width, wrap_map);
+        let click = self.screen_to_position(ctx, pos, layout, wrap_map);
         let line = match self.doc.buffer.line(click.line) {
             Ok(slice) => line_content_string(slice),
             // The buffer refuses only a line past the last one: the click is

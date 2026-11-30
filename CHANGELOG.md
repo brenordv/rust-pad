@@ -39,6 +39,12 @@
   (its width was rounded to 1/32 of a point), so on lines longer than a few hundred characters a click could
   land one character away and the caret could sit beside its character; at column 1000 the caret was about 6
   pixels off.
+- **The caret, clicks and selection line up with emoji and accented letters.** On a line holding an emoji (drawn
+  wider than one character) or a letter with a separate combining accent, the caret, a click, the selection, the
+  highlights for the selected word and the matching bracket, the special-character dots, and the link underline and
+  Ctrl+Click were placed on a fixed character grid and drifted from the text, by most of a character per emoji. They
+  now follow the drawn characters, and horizontal scrolling reaches the end of such a line. With word wrap on, a
+  wrapped row holding emoji can still run past the right edge.
 
 ## [3.2.4]
 

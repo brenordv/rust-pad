@@ -8,11 +8,12 @@ use egui::{
     Color32, CursorIcon, Event, FontId, Id, Modifiers, Pos2, Rect, Sense, Shape, TextFormat,
 };
 use rust_pad_config::AppConfig;
+use rust_pad_core::cursor::Position;
 use rust_pad_core::document::Document;
 
 use super::widget::{EditorWidget, SCROLLBAR_WIDTH, TEXT_LEFT_PADDING};
 use crate::app::App;
-use crate::editor::EditorTheme;
+use crate::editor::{EditorTheme, SyntaxHighlighter};
 use crate::test_support::{command_modifiers, run_headless, run_headless_output};
 
 const SCREEN_HEIGHT: f32 = 400.0;
@@ -26,10 +27,24 @@ struct FrameReport {
     cursor_icon: CursorIcon,
 }
 
+/// One text row as the frame drew it, in screen coordinates.
+pub(super) struct DrawnRow {
+    /// The pen boundary before each glyph and after the last one: the text
+    /// shape's x plus its row's x plus the running sum of glyph advances.
+    pub(super) pen_x: Vec<f32>,
+    /// Each glyph's advance.
+    pub(super) adv: Vec<f32>,
+    /// Each glyph's origin: the text shape's x plus its row's and glyph's x.
+    pub(super) origin_x: Vec<f32>,
+}
+
 pub(super) struct Harness {
     ctx: egui::Context,
     pub(super) doc: Document,
     theme: EditorTheme,
+    /// The highlighter each frame passes to the editor; `None` unless
+    /// [`Self::highlighted`] set one.
+    highlighter: Option<SyntaxHighlighter>,
     pub(super) clickable_links: bool,
     pub(super) word_wrap: bool,
     pub(super) line_numbers: bool,
@@ -95,6 +110,7 @@ impl Harness {
                 ..Default::default()
             },
             theme,
+            highlighter: None,
             clickable_links,
             word_wrap,
             line_numbers: false,
@@ -112,6 +128,20 @@ impl Harness {
         harness.frame(vec![]);
         harness.frame(vec![]);
         harness
+    }
+
+    /// The harness with a syntax highlighter passed to the editor from the
+    /// next frame on, as the app passes one, and two frames drawn with it.
+    pub(super) fn highlighted(mut self) -> Self {
+        self.highlighter = Some(SyntaxHighlighter::new());
+        self.frame(vec![]);
+        self.frame(vec![]);
+        self
+    }
+
+    /// Sets the screen width the next frame lays the editor out on.
+    pub(super) fn set_screen_width(&mut self, width: f32) {
+        self.screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, SCREEN_HEIGHT));
     }
 
     fn raw(&mut self, events: Vec<Event>) -> egui::RawInput {
@@ -137,7 +167,8 @@ impl Harness {
         let mut editor_id = Id::NULL;
         let mut window_rect = Rect::NOTHING;
         let output = run_headless_output(&self.ctx, raw, |ui| {
-            let mut editor = EditorWidget::new(&mut self.doc, &self.theme, None);
+            let mut editor =
+                EditorWidget::new(&mut self.doc, &self.theme, self.highlighter.as_ref());
             editor.show_line_numbers = self.line_numbers;
             editor.show_special_chars = self.special_chars;
             editor.modal_dialog_open = self.modal_dialog_open;
@@ -202,8 +233,10 @@ impl Harness {
     fn frame_shapes(&mut self) -> Vec<Shape> {
         let raw = self.raw(vec![]);
         let output = run_headless_output(&self.ctx, raw, |ui| {
-            let mut editor = EditorWidget::new(&mut self.doc, &self.theme, None);
+            let mut editor =
+                EditorWidget::new(&mut self.doc, &self.theme, self.highlighter.as_ref());
             editor.show_line_numbers = false;
+            editor.show_special_chars = self.special_chars;
             editor.word_wrap = self.word_wrap;
             editor.clickable_links = self.clickable_links;
             editor.show(ui);
@@ -229,8 +262,13 @@ impl Harness {
         self.ctx.fonts_mut(|f| f.layout_job(job)).rect.width()
     }
 
-    fn line_height(&self) -> f32 {
+    pub(super) fn line_height(&self) -> f32 {
         self.theme.font_size * self.theme.line_height_factor
+    }
+
+    /// Whether the last frame requested an immediate repaint.
+    pub(super) fn requested_repaint(&self) -> bool {
+        self.ctx.requested_repaint_last_pass()
     }
 
     pub(super) fn text_left(&self) -> f32 {
@@ -360,6 +398,86 @@ impl Harness {
         let text = &texts[row];
         let placed = &text.galley.rows[0];
         text.pos.x + placed.pos.x + placed.glyphs[col].pos.x
+    }
+
+    /// The editor's character cell: the advance of "M" in the editor font at
+    /// the theme's font size, as the widget measures it.
+    pub(super) fn cell_width(&self) -> f32 {
+        let job = LayoutJob::simple_singleline(
+            "M".to_owned(),
+            FontId::monospace(self.theme.font_size),
+            Color32::WHITE,
+        );
+        self.ctx.fonts_mut(|f| f.layout_job(job)).rows[0].glyphs[0].advance_width
+    }
+
+    /// The text shapes the next frame draws.
+    pub(super) fn texts(&mut self) -> Vec<TextShape> {
+        self.frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Text row `row` of the editor as the next frame draws it: the text
+    /// shape with the most glyphs whose top lies in that row's band, at the
+    /// document's zoom.
+    pub(super) fn drawn_row(&mut self, row: usize) -> DrawnRow {
+        let line_height = self.line_height() * self.doc.zoom_level;
+        let top = self.editor_rect.min.y + row as f32 * line_height;
+        let text = self
+            .texts()
+            .into_iter()
+            .filter(|text| text.pos.y >= top && text.pos.y < top + line_height)
+            .max_by_key(|text| text.galley.rows.first().map_or(0, |r| r.glyphs.len()))
+            .expect("the frame draws a text shape on the row");
+        let placed = &text.galley.rows[0];
+        let left = text.pos.x + placed.pos.x;
+        let mut pen = left;
+        let mut drawn = DrawnRow {
+            pen_x: vec![pen],
+            adv: Vec::new(),
+            origin_x: Vec::new(),
+        };
+        for glyph in &placed.glyphs {
+            drawn.adv.push(glyph.advance_width);
+            drawn.origin_x.push(left + glyph.pos.x);
+            pen += glyph.advance_width;
+            drawn.pen_x.push(pen);
+        }
+        drawn
+    }
+
+    /// The rectangles filled with `color` in the next frame.
+    pub(super) fn rects_filled(&mut self, color: Color32) -> Vec<Rect> {
+        self.frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Rect(rect) if rect.fill == color => Some(rect.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The screen x of each caret the next frame draws in `color`.
+    pub(super) fn caret_xs(&mut self, color: Color32) -> Vec<f32> {
+        self.frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::LineSegment { points, stroke } if stroke.color == color => Some(points[0].x),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Puts the primary caret at `(line, col)` with a fresh activity time,
+    /// so the next frame draws it.
+    pub(super) fn set_caret(&mut self, line: usize, col: usize) {
+        self.doc.cursor.position = Position::new(line, col);
+        self.doc.cursor_activity_time = self.time;
     }
 
     /// The screen x of the primary caret the next frame draws, or `None`

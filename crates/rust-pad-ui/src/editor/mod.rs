@@ -3,6 +3,7 @@ mod input;
 mod links;
 mod painter;
 pub(crate) mod render_cache;
+mod row_geometry;
 mod scrollbar;
 mod special_chars;
 #[cfg(test)]

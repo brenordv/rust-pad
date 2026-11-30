@@ -1,7 +1,8 @@
 //! Galley render cache for the editor widget.
 //!
-//! Caches egui `Galley` layouts per logical line so that unchanged lines
-//! skip syntax highlighting and text layout on subsequent frames, and the
+//! Caches egui `Galley` layouts per row, with their pen positions, so that
+//! unchanged rows skip syntax highlighting and text layout on subsequent
+//! frames; the widest drawn row seen in the current content version; and the
 //! link ranges of the last scanned lines so that an unchanged view skips the
 //! link scan.
 
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use egui::Galley;
 
 use super::links::LinkRangeCache;
+use super::row_geometry::{pen_positions, RowFingerprint};
 
 /// Hash of the active syntect colour theme (e.g. `"base16-eighties.dark"`).
 ///
@@ -29,17 +31,38 @@ pub(crate) struct SyntaxThemeHash(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SyntaxNameHash(pub u64);
 
-/// Cached galley for a single line.
+/// Cached galley for a single row.
 struct CachedGalley {
-    /// Hash of the line content (used to detect changes).
+    /// Hash of the row content (used to detect changes).
     content_hash: u64,
     /// The cached galley.
     galley: Arc<Galley>,
+    /// The pen positions of the galley's first row.
+    pens: Arc<[f32]>,
+    /// The row text the entry was last checked against, or `None` until it
+    /// is checked.
+    verified: Option<RowFingerprint>,
+}
+
+/// A row's galley with the pen positions of its first row.
+#[derive(Clone)]
+pub(crate) struct RowEntry {
+    pub(crate) galley: Arc<Galley>,
+    pub(crate) pens: Arc<[f32]>,
+}
+
+impl RowEntry {
+    /// Pairs `galley` with its pen positions.
+    pub(crate) fn new(galley: Arc<Galley>) -> Self {
+        let pens = pen_positions(&galley);
+        Self { galley, pens }
+    }
 }
 
 /// Per-document render cache stored as `Box<dyn Any + Send>` on `Document::render_cache`.
 pub(crate) struct RenderCache {
-    /// Cached galleys keyed by logical line index.
+    /// Cached galleys keyed by row: the logical line unwrapped, the visual
+    /// line wrapped.
     galleys: HashMap<usize, CachedGalley>,
     /// Content version when the cache was last validated.
     last_version: u64,
@@ -54,6 +77,13 @@ pub(crate) struct RenderCache {
     /// Hash of the active syntax-language name (invalidate when the file
     /// extension changes, e.g. Untitled saved as `*.md`).
     last_syntax_name: SyntaxNameHash,
+    /// Whether special characters were shown when the galleys were cached.
+    /// A row holding a badge char is drawn on badge cells, not as a galley,
+    /// only while they are shown, so a change clears the galleys.
+    last_special_chars: bool,
+    /// A content version and the widest drawn row end measured in it, or
+    /// `None` before the first measurement and after a clear.
+    widest_row: Option<(u64, f32)>,
     /// The link ranges of the logical lines last scanned with clickable
     /// links on, or `None` before the first scan. Font, theme and grammar
     /// changes leave it alone, since link ranges depend only on the text.
@@ -69,15 +99,24 @@ impl RenderCache {
             last_line_height: 0.0,
             last_syntax_theme: SyntaxThemeHash(0),
             last_syntax_name: SyntaxNameHash(0),
+            last_special_chars: false,
+            widest_row: None,
             link_ranges: None,
         }
+    }
+
+    /// Removes every cached galley and the widest measured row.
+    fn clear_rows(&mut self) {
+        self.galleys.clear();
+        self.widest_row = None;
     }
 
     /// Validates the cache against the current font size, colour theme, and
     /// syntax language.
     ///
     /// Font size, colour theme, and syntax-language changes all require a
-    /// full clear: every galley embeds font metrics, highlight colours, and
+    /// full clear of the galleys, their checked row texts and the widest
+    /// measured row: every galley embeds font metrics, highlight colours, and
     /// the per-token colouring produced by the active language definition.
     /// Content version changes do **not** clear the cache: per-line content
     /// hashes in [`get`] already handle correctness by returning `None` when
@@ -92,18 +131,18 @@ impl RenderCache {
     ) {
         // Font size change: must clear everything (galleys are font-dependent).
         if (self.last_font_size - font_size).abs() > f32::EPSILON {
-            self.galleys.clear();
+            self.clear_rows();
             self.last_font_size = font_size;
         }
         // Line-height change (theme switch at constant font size): clear so
         // rows lay out with the new metrics instead of stale cached ones.
         if (self.last_line_height - line_height).abs() > f32::EPSILON {
-            self.galleys.clear();
+            self.clear_rows();
             self.last_line_height = line_height;
         }
         // Syntax theme change: must clear everything (galleys embed highlight colors).
         if self.last_syntax_theme != syntax_theme {
-            self.galleys.clear();
+            self.clear_rows();
             self.last_syntax_theme = syntax_theme;
         }
         // Syntax-language change (e.g. Untitled saved as *.md): clear so
@@ -116,22 +155,73 @@ impl RenderCache {
                 self.last_syntax_name.0,
                 syntax_name.0
             );
-            self.galleys.clear();
+            self.clear_rows();
             self.last_syntax_name = syntax_name;
         }
         // Version change: do NOT clear. Per-line content hashes handle correctness.
         self.last_version = version;
     }
 
+    /// Records whether special characters are shown, and clears the galleys,
+    /// their checked row texts and the widest measured row when that differs
+    /// from what the cache was filled under, in either direction.
+    pub(super) fn validate_badge_mode(&mut self, show_special_chars: bool) {
+        if self.last_special_chars != show_special_chars {
+            self.clear_rows();
+            self.last_special_chars = show_special_chars;
+        }
+    }
+
     /// Looks up a cached galley for a line.
-    pub fn get(&self, line_idx: usize, content_hash: u64) -> Option<Arc<Galley>> {
+    pub fn get(&self, line_idx: usize, content_hash: u64) -> Option<RowEntry> {
         self.galleys.get(&line_idx).and_then(|entry| {
             if entry.content_hash == content_hash {
-                Some(Arc::clone(&entry.galley))
+                Some(entry.row_entry())
             } else {
                 None
             }
         })
+    }
+
+    /// Records that the entry under `line_idx` holds the galley of the row
+    /// text `fingerprint` names. Does nothing when there is no entry.
+    pub(super) fn verify(&mut self, line_idx: usize, fingerprint: RowFingerprint) {
+        if let Some(entry) = self.galleys.get_mut(&line_idx) {
+            entry.verified = Some(fingerprint);
+        }
+    }
+
+    /// Looks up the entry under `line_idx` when it was last checked against
+    /// the row text `fingerprint` names.
+    pub(super) fn get_verified(
+        &self,
+        line_idx: usize,
+        fingerprint: RowFingerprint,
+    ) -> Option<RowEntry> {
+        self.galleys
+            .get(&line_idx)
+            .filter(|entry| entry.verified == Some(fingerprint))
+            .map(CachedGalley::row_entry)
+    }
+
+    /// Returns the widest drawn row end kept, whatever content version it
+    /// was measured in, or `None` when none is kept.
+    pub(super) fn widest_row(&self) -> Option<f32> {
+        self.widest_row.map(|(_, width)| width)
+    }
+
+    /// Keeps `width` as the widest drawn row end for content version
+    /// `version`: the larger of it and the width kept for that version, or
+    /// `width` alone when the kept width belongs to another version or none
+    /// is kept. Returns whether the kept width changed.
+    pub(super) fn merge_widest_row(&mut self, version: u64, width: f32) -> bool {
+        let previous = self.widest_row();
+        let merged = match self.widest_row {
+            Some((kept_version, kept)) if kept_version == version => kept.max(width),
+            Some(_) | None => width,
+        };
+        self.widest_row = Some((version, merged));
+        previous.map(f32::to_bits) != Some(merged.to_bits())
     }
 
     /// Removes cached entries whose line index falls outside the visible
@@ -146,15 +236,29 @@ impl RenderCache {
             .retain(|&line_idx, _| line_idx >= lo && line_idx <= hi);
     }
 
-    /// Stores a galley in the cache.
-    pub fn insert(&mut self, line_idx: usize, content_hash: u64, galley: Arc<Galley>) {
+    /// Stores a galley in the cache with its pen positions, not yet checked
+    /// against any row text, and returns it.
+    pub fn insert(&mut self, line_idx: usize, content_hash: u64, galley: Arc<Galley>) -> RowEntry {
+        let entry = RowEntry::new(galley);
         self.galleys.insert(
             line_idx,
             CachedGalley {
                 content_hash,
-                galley,
+                galley: Arc::clone(&entry.galley),
+                pens: Arc::clone(&entry.pens),
+                verified: None,
             },
         );
+        entry
+    }
+}
+
+impl CachedGalley {
+    fn row_entry(&self) -> RowEntry {
+        RowEntry {
+            galley: Arc::clone(&self.galley),
+            pens: Arc::clone(&self.pens),
+        }
     }
 }
 

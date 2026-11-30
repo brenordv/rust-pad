@@ -1,11 +1,11 @@
 //! Alt+Click (Option+Click on macOS) adds a secondary cursor in the editor
 //! widget.
 
-use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
+use egui::{Event, Modifiers, PointerButton, Pos2, Response, Ui};
 
 use rust_pad_core::cursor::{Cursor, Position};
 
-use super::widget::EditorWidget;
+use super::widget::{EditorWidget, FrameLayout};
 use super::wrap_map::WrapMap;
 
 /// A primary press made on the editor with exactly Alt held, kept in egui's
@@ -45,9 +45,7 @@ impl<'a> EditorWidget<'a> {
         &mut self,
         ui: &Ui,
         response: &Response,
-        text_area: Rect,
-        line_height: f32,
-        char_width: f32,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
     ) -> bool {
         let id = response.id;
@@ -75,7 +73,7 @@ impl<'a> EditorWidget<'a> {
         }
         let press = AltPress {
             document_id: self.doc.id,
-            position: self.press_position(pos, text_area, line_height, char_width, wrap_map),
+            position: self.press_position(ui.ctx(), pos, layout, wrap_map),
         };
         if down {
             ui.ctx().data_mut(|d| d.insert_temp(id, press));
@@ -88,21 +86,18 @@ impl<'a> EditorWidget<'a> {
     /// Returns the text position of the screen position `pos`, clamped to
     /// the text, or `None` when `pos` is outside the text area.
     fn press_position(
-        &self,
+        &mut self,
+        ctx: &egui::Context,
         pos: Pos2,
-        text_area: Rect,
-        line_height: f32,
-        char_width: f32,
+        layout: &FrameLayout,
         wrap_map: Option<&WrapMap>,
     ) -> Option<Position> {
-        if !text_area.contains(pos) {
+        if !layout.text_area.contains(pos) {
             return None;
         }
+        let position = self.screen_to_position(ctx, pos, layout, wrap_map);
         let mut cursor = Cursor::new();
-        cursor.move_to(
-            self.screen_to_position(pos, text_area, line_height, char_width, wrap_map),
-            &self.doc.buffer,
-        );
+        cursor.move_to(position, &self.doc.buffer);
         Some(cursor.position)
     }
 
