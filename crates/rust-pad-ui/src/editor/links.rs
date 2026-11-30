@@ -24,13 +24,13 @@ const LINK_UNDERLINE_WIDTH: f32 = 1.0;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LinkRangeCache {
     /// `content_version` of the text the ranges were found in.
-    pub(super) version: u64,
+    version: u64,
     /// The first logical line scanned.
-    pub(super) first_line: usize,
+    first_line: usize,
     /// The logical line just past the last one scanned.
-    pub(super) end_line: usize,
+    end_line: usize,
     /// Document char ranges `(start, end)` of the links on those lines.
-    pub(super) ranges: Vec<(usize, usize)>,
+    ranges: Vec<(usize, usize)>,
 }
 
 impl<'a> EditorWidget<'a> {
@@ -294,7 +294,6 @@ mod tests {
     use egui::Modifiers;
     use rust_pad_core::cursor::{Cursor, Position};
 
-    use super::super::render_cache::get_render_cache;
     use super::super::test_harness::Harness;
     use super::super::widget::SCROLLBAR_WIDTH;
     use super::*;
@@ -626,6 +625,33 @@ mod tests {
 
         assert!(at_the_top.is_empty(), "{at_the_top:?}");
         assert_eq!(scrolled.len(), 1);
+    }
+
+    #[test]
+    fn zooming_out_underlines_a_link_that_comes_into_view_below() {
+        let text = plain_lines_with_a_link_on(30, 100);
+        let mut harness = Harness::new(&text, true, false, 800.0);
+        let at_full_size = harness.link_underlines();
+        harness.doc.zoom_level = 0.5;
+
+        let zoomed_out = harness.link_underlines();
+
+        assert!(at_full_size.is_empty(), "{at_full_size:?}");
+        assert_eq!(zoomed_out.len(), 1);
+    }
+
+    #[test]
+    fn scrolling_up_near_the_end_underlines_a_link_that_comes_into_view_above() {
+        let text = plain_lines_with_a_link_on(90, 100);
+        let mut harness = Harness::new(&text, true, false, 800.0);
+        harness.doc.scroll_y = 95.0;
+        let near_the_end = harness.link_underlines();
+        harness.doc.scroll_y = 90.0;
+
+        let scrolled_up = harness.link_underlines();
+
+        assert!(near_the_end.is_empty(), "{near_the_end:?}");
+        assert_eq!(scrolled_up.len(), 1);
     }
 
     #[test]
