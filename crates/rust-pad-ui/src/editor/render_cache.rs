@@ -1,12 +1,16 @@
 //! Galley render cache for the editor widget.
 //!
 //! Caches egui `Galley` layouts per logical line so that unchanged lines
-//! skip syntax highlighting and text layout on subsequent frames.
+//! skip syntax highlighting and text layout on subsequent frames, and the
+//! link ranges of the last scanned lines so that an unchanged view skips the
+//! link scan.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::Galley;
+
+use super::links::LinkRangeCache;
 
 /// Hash of the active syntect colour theme (e.g. `"base16-eighties.dark"`).
 ///
@@ -50,6 +54,10 @@ pub(crate) struct RenderCache {
     /// Hash of the active syntax-language name (invalidate when the file
     /// extension changes, e.g. Untitled saved as `*.md`).
     last_syntax_name: SyntaxNameHash,
+    /// The link ranges of the logical lines last scanned with clickable
+    /// links on, or `None` before the first scan. Font, theme and grammar
+    /// changes leave it alone, since link ranges depend only on the text.
+    pub(super) link_ranges: Option<LinkRangeCache>,
 }
 
 impl RenderCache {
@@ -61,6 +69,7 @@ impl RenderCache {
             last_line_height: 0.0,
             last_syntax_theme: SyntaxThemeHash(0),
             last_syntax_name: SyntaxNameHash(0),
+            link_ranges: None,
         }
     }
 

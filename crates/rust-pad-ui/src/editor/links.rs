@@ -5,20 +5,42 @@
 //! right-click reports one through `EditorWidget::right_clicked_link`, and
 //! holding Ctrl (Cmd) over one shows the pointing-hand cursor.
 
+use std::ops::Range;
+
 use egui::{CursorIcon, PointerButton, Pos2, Rect, Response, Stroke, Ui};
 
+use rust_pad_core::buffer::TextBuffer;
 use rust_pad_core::links::{find_links, link_at};
 
+use super::render_cache::get_render_cache;
 use super::widget::{line_content_string, EditorWidget, LineSegmentInfo};
 use super::wrap_map::WrapMap;
 
 /// Underline thickness in logical pixels.
 const LINK_UNDERLINE_WIDTH: f32 = 1.0;
 
+/// The document char ranges of the links on one span of logical lines, with
+/// the document `content_version` of the text they were found in.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LinkRangeCache {
+    /// `content_version` of the text the ranges were found in.
+    pub(super) version: u64,
+    /// The first logical line scanned.
+    pub(super) first_line: usize,
+    /// The logical line just past the last one scanned.
+    pub(super) end_line: usize,
+    /// Document char ranges `(start, end)` of the links on those lines.
+    pub(super) ranges: Vec<(usize, usize)>,
+}
+
 impl<'a> EditorWidget<'a> {
     /// Fills `link_ranges` with the document char ranges of the links on the
     /// logical lines visible this frame. Leaves it empty when
     /// `clickable_links` is off.
+    ///
+    /// The ranges found are kept in the document's `RenderCache` with the
+    /// `content_version` and the logical line range they cover, and reused
+    /// without a scan while both stay the same.
     pub(super) fn collect_link_ranges(
         &mut self,
         wrap_map: Option<&WrapMap>,
@@ -44,22 +66,29 @@ impl<'a> EditorWidget<'a> {
             }
             None => (first_row, end_row),
         };
-        for line_idx in first_line..end_line.min(total_lines) {
-            // The range stops at the buffer's line count, so both reads
-            // succeed; a line the buffer can't return has no link to draw.
-            let (Ok(slice), Ok(line_start)) = (
-                self.doc.buffer.line(line_idx),
-                self.doc.buffer.line_to_char(line_idx),
-            ) else {
-                continue;
-            };
-            let text = line_content_string(slice);
-            self.link_ranges.extend(
-                find_links(&text)
-                    .into_iter()
-                    .map(|range| (line_start + range.start, line_start + range.end)),
-            );
+        let end_line = end_line.min(total_lines);
+        if end_line <= first_line {
+            return;
         }
+        let version = self.doc.content_version;
+        let cache = get_render_cache(&mut self.doc.render_cache);
+        if let Some(entry) = &cache.link_ranges {
+            if entry.version == version
+                && entry.first_line == first_line
+                && entry.end_line == end_line
+            {
+                self.link_ranges.extend_from_slice(&entry.ranges);
+                return;
+            }
+        }
+        let ranges = scan_link_ranges(&self.doc.buffer, first_line..end_line);
+        self.link_ranges.extend_from_slice(&ranges);
+        cache.link_ranges = Some(LinkRangeCache {
+            version,
+            first_line,
+            end_line,
+            ranges,
+        });
     }
 
     /// Draws a one-pixel underline in the theme's link color under each part
@@ -238,11 +267,34 @@ impl<'a> EditorWidget<'a> {
     }
 }
 
+/// Returns the document char ranges `(start, end)` of the links on the
+/// logical lines in `lines`, in document order. `lines` must end at or before
+/// the buffer's line count.
+fn scan_link_ranges(buffer: &TextBuffer, lines: Range<usize>) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for line_idx in lines {
+        // The range stops at the buffer's line count, so both reads
+        // succeed; a line the buffer can't return has no link to draw.
+        let (Ok(slice), Ok(line_start)) = (buffer.line(line_idx), buffer.line_to_char(line_idx))
+        else {
+            continue;
+        };
+        let text = line_content_string(slice);
+        ranges.extend(
+            find_links(&text)
+                .into_iter()
+                .map(|range| (line_start + range.start, line_start + range.end)),
+        );
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use egui::Modifiers;
     use rust_pad_core::cursor::{Cursor, Position};
 
+    use super::super::render_cache::get_render_cache;
     use super::super::test_harness::Harness;
     use super::super::widget::SCROLLBAR_WIDTH;
     use super::*;
@@ -259,6 +311,27 @@ mod tests {
             shift: true,
             ..command_modifiers()
         }
+    }
+
+    /// The start and end columns of `underline` on its row of an unwrapped
+    /// line, rounded to the nearest column.
+    fn underline_cols(harness: &Harness, [start, end]: [Pos2; 2]) -> (usize, usize) {
+        let col = |x: f32| ((x - harness.text_left()) / harness.char_width()).round() as usize;
+        (col(start.x), col(end.x))
+    }
+
+    /// `total` lines of plain text, with [`LINE`] as line `link_line`.
+    fn plain_lines_with_a_link_on(link_line: usize, total: usize) -> String {
+        (0..total)
+            .map(|line| {
+                if line == link_line {
+                    LINE.to_string()
+                } else {
+                    format!("plain line {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -525,6 +598,107 @@ mod tests {
 
         assert_eq!(underlines.len(), 2);
         assert!(underlines[0][0].y < underlines[1][0].y);
+    }
+
+    #[test]
+    fn an_edit_before_a_link_moves_its_underline() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        harness.link_underlines();
+        harness.doc.insert_text("ab");
+
+        let underlines = harness.link_underlines();
+
+        assert_eq!(underlines.len(), 1);
+        assert_eq!(
+            underline_cols(&harness, underlines[0]),
+            (URL_START_COL + 2, URL_START_COL + 2 + URL.len())
+        );
+    }
+
+    #[test]
+    fn scrolling_to_a_link_below_the_view_underlines_it() {
+        let text = plain_lines_with_a_link_on(80, 100);
+        let mut harness = Harness::new(&text, true, false, 800.0);
+        let at_the_top = harness.link_underlines();
+        harness.doc.scroll_y = 75.0;
+
+        let scrolled = harness.link_underlines();
+
+        assert!(at_the_top.is_empty(), "{at_the_top:?}");
+        assert_eq!(scrolled.len(), 1);
+    }
+
+    #[test]
+    fn an_edit_made_while_links_are_off_is_underlined_once_they_are_back_on() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        harness.link_underlines();
+        harness.clickable_links = false;
+        harness.doc.insert_text("ab");
+        harness.link_underlines();
+        harness.clickable_links = true;
+
+        let underlines = harness.link_underlines();
+
+        assert_eq!(underlines.len(), 1);
+        assert_eq!(
+            underline_cols(&harness, underlines[0]),
+            (URL_START_COL + 2, URL_START_COL + 2 + URL.len())
+        );
+    }
+
+    #[test]
+    fn turning_word_wrap_on_underlines_each_row_of_a_long_link() {
+        let long_url = "https://example.com/a/very/long/path/that/wraps/over/rows";
+        let mut harness = Harness::new(long_url, true, false, 300.0);
+        harness.link_underlines();
+        harness.word_wrap = true;
+
+        let underlines = harness.link_underlines();
+
+        assert_eq!(underlines.len(), 2);
+        assert!(underlines[0][0].y < underlines[1][0].y);
+    }
+
+    #[test]
+    fn a_frame_stores_its_link_ranges_under_the_version_and_visible_lines() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+
+        harness.frame(vec![]);
+
+        let expected = LinkRangeCache {
+            version: harness.doc.content_version,
+            first_line: 0,
+            end_line: 1,
+            ranges: vec![(URL_START_COL, URL_START_COL + URL.len())],
+        };
+        let stored = &get_render_cache(&mut harness.doc.render_cache).link_ranges;
+        assert_eq!(stored.as_ref(), Some(&expected));
+    }
+
+    #[test]
+    fn a_stored_entry_for_the_current_key_is_drawn_until_the_version_changes() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let version = harness.doc.content_version;
+        get_render_cache(&mut harness.doc.render_cache).link_ranges = Some(LinkRangeCache {
+            version,
+            first_line: 0,
+            end_line: 1,
+            ranges: vec![(0, 3)],
+        });
+        let planted = harness.link_underlines();
+        harness.doc.insert_text("a");
+        harness.doc.undo();
+
+        let rescanned = harness.link_underlines();
+
+        assert_eq!(harness.doc.buffer.to_string(), LINE);
+        assert_eq!(planted.len(), 1);
+        assert_eq!(underline_cols(&harness, planted[0]), (0, 3));
+        assert_eq!(rescanned.len(), 1);
+        assert_eq!(
+            underline_cols(&harness, rescanned[0]),
+            (URL_START_COL, URL_START_COL + URL.len())
+        );
     }
 
     #[test]

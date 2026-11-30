@@ -97,6 +97,8 @@ mod tests {
     use egui::{CursorIcon, Event, Modifiers, PointerButton, Pos2, Rect, Shape};
 
     use super::*;
+    use crate::dialogs::{FindReplaceAction, SearchScope};
+    use crate::editor::{EditorTheme, EditorWidget};
     use crate::tabs::PaneId;
     use crate::test_support::{command_modifiers, register_ui_font_aliases, run_headless_output};
     use rust_pad_core::cursor::Position;
@@ -247,6 +249,30 @@ mod tests {
 
     fn split_panes(app: &mut App, ui: &mut egui::Ui) {
         app.render_split_panes(ui, false, false);
+    }
+
+    /// An editor over the active document with clickable links on, no line
+    /// numbers and the default editor theme.
+    fn editor_with_links(app: &mut App, ui: &mut egui::Ui) {
+        let theme = EditorTheme::default();
+        let mut editor = EditorWidget::new(app.tabs.active_doc_mut(), &theme, None);
+        editor.show_line_numbers = false;
+        editor.clickable_links = true;
+        editor.show(ui);
+    }
+
+    /// The link underlines one `editor_with_links` frame draws.
+    fn editor_link_underlines(app: &mut App, frames: &mut Frames) -> Vec<[Pos2; 2]> {
+        let link_color = EditorTheme::default().link_color;
+        frames
+            .run_output(app, vec![], editor_with_links)
+            .shapes
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                Shape::LineSegment { points, stroke } if stroke.color == link_color => Some(points),
+                _ => None,
+            })
+            .collect()
     }
 
     fn on_first_line(editor_rect: Rect) -> Pos2 {
@@ -687,6 +713,41 @@ mod tests {
         let output = frames.run_output(&mut app, vec![], single_pane);
 
         assert_eq!(output.platform_output.cursor_icon, CursorIcon::PointingHand);
+    }
+
+    #[test]
+    fn replace_all_inside_a_link_moves_its_underline() {
+        let long_link = "https://example.com/long";
+        let mut app = crate::app::tests::test_app();
+        app.tabs
+            .active_doc_mut()
+            .insert_text(&format!("see {long_link} now"));
+        app.find_replace.find_text = "/long".to_string();
+        app.find_replace.options.query = "/long".to_string();
+        app.find_replace.replace_text = String::new();
+        app.find_replace.scope = SearchScope::CurrentTab;
+        let mut frames = Frames::new();
+        let before = editor_link_underlines(&mut app, &mut frames);
+        let [before_start, before_end] = before[0];
+        let char_width = (before_end.x - before_start.x) / long_link.len() as f32;
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+        let after = editor_link_underlines(&mut app, &mut frames);
+
+        assert_eq!(
+            app.tabs.active_doc().buffer.to_string(),
+            "see https://example.com now"
+        );
+        assert_eq!(after.len(), 1);
+        let [after_start, after_end] = after[0];
+        assert!(
+            (after_start.x - before_start.x).abs() < 0.5,
+            "{after_start:?}"
+        );
+        assert!(
+            (before_end.x - after_end.x - 5.0 * char_width).abs() < 0.5,
+            "{before_end:?} {after_end:?}"
+        );
     }
 
     #[test]
