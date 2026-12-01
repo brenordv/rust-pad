@@ -751,7 +751,7 @@ impl AppConfig {
         }
         let mut file = options.open(path)?;
         file.write_all(bytes)?;
-        file.sync_all()
+        crate::file_sync::sync_to_disk(&file)
     }
 
     /// Adds any built-in theme that is missing, so configs serialized by

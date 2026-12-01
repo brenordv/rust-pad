@@ -17,5 +17,10 @@ dirs.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 
+# macOS only: a plain fsync, for file systems that refuse the full flush
+# File::sync_all asks for there.
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

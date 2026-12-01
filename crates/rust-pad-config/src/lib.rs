@@ -1,6 +1,7 @@
 pub mod color;
 pub mod config;
 mod db_helpers;
+mod file_sync;
 pub mod paths;
 pub mod permissions;
 pub mod problem_log;
