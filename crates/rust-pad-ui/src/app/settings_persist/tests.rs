@@ -69,13 +69,13 @@ fn logged_count(baseline: usize, needle: &str) -> usize {
 }
 
 /// An app in `dir` whose current settings count as saved, as after a launch.
-fn launched_in(dir: &Path) -> App {
+pub(crate) fn launched_in(dir: &Path) -> App {
     let mut app = app_in(dir);
     app.settings_save = SettingsSaveState::after_load(app.current_config(), None);
     app
 }
 
-fn read_saved(path: &Path) -> AppConfig {
+pub(crate) fn read_saved(path: &Path) -> AppConfig {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

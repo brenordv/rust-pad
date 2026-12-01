@@ -36,6 +36,11 @@
   being moved aside, and that session doesn't save settings over it. Settings are synced to disk before they replace
   the file, so a power cut just after a save no longer leaves an empty settings file, and a window starting while
   another one saves no longer overwrites that save with defaults.
+- **The session autosave keeps running while rust-pad is minimized.** The 30-second session autosave of unsaved tabs,
+  settings, cursor positions and undo history paused while the window was minimized, so a change made just before
+  minimizing was lost if Windows restarted or rust-pad was killed before the window was restored. It now runs while
+  minimized too, except on Wayland, where a minimized window isn't woken. Auto-save of file-backed documents still
+  waits until the window is restored.
 - **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the
   tab as saved without the replacement, so closing it asked nothing and the change was lost. Replace All in an
   untitled tab also wasn't picked up by the session autosave until the next keystroke.

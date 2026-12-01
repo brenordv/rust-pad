@@ -16,6 +16,7 @@ mod external_change_dialog;
 mod file_dialog_state;
 mod file_ops;
 mod find_results;
+mod flush_tick;
 mod instance_requests;
 mod links;
 mod live_monitor;
@@ -1738,6 +1739,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.instance_tick(ctx);
+        self.flush_tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1902,18 +1904,6 @@ impl eframe::App for App {
 
         // Workspace filesystem watcher: apply pending events to the tree
         self.tick_workspace_watcher();
-
-        // Periodic flush of undo history + crash-safe session autosave. The
-        // autosave snapshots unsaved-buffer content (when it changed) so a
-        // hard abort before the next clean exit loses at most one interval of
-        // edits, instead of everything since the last clean exit.
-        if self.last_flush.elapsed() >= Duration::from_secs(FLUSH_INTERVAL_SECS) {
-            self.tabs.flush_all_history();
-            self.maybe_autosave_session();
-            self.maybe_persist_view_states();
-            self.maybe_save_settings();
-            self.last_flush = Instant::now();
-        }
 
         // Auto-save file-backed documents
         self.auto_save.tick(&mut self.tabs);
