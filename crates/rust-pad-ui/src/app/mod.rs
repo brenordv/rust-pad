@@ -6342,7 +6342,7 @@ mod tests {
     }
 
     #[test]
-    fn test_refresh_problem_count_without_store() {
+    fn refresh_problem_count_stale_value_becomes_live_unread_count() {
         let mut app = test_app();
         app.problems_unread = usize::MAX;
         let before = crate::problem_log::unread_count();
@@ -6370,7 +6370,7 @@ mod tests {
     // serialise these four tests on a dedicated mutex (no serial_test
     // dep) and use snapshot/records_since to filter out noise from any
     // other tests in the same binary. `init_for_tests` is idempotent:
-    // first call wins, later calls reuse the same temp-backed store.
+    // first call wins, later calls reuse the same in-memory store.
 
     use std::sync::Mutex;
     static COPY_CONTENTS_TEST_LOCK: Mutex<()> = Mutex::new(());

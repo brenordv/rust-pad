@@ -120,7 +120,16 @@ impl ProblemStore {
 
     /// Creates the problems table in `db` if needed and seeds the ID counter
     /// from the newest stored entry, in one write transaction.
-    pub(crate) fn from_database(db: Database) -> Result<Self> {
+    ///
+    /// Sets no file permissions; [`ProblemStore::open`] is the constructor
+    /// that restricts the database file to its owner on Unix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write transaction cannot begin or commit, the
+    /// table cannot be created, the newest entry cannot be read, or the
+    /// stored ids are exhausted.
+    pub fn from_database(db: Database) -> Result<Self> {
         let write_txn = db
             .begin_write()
             .context("Failed to begin initial problem-log write transaction")?;

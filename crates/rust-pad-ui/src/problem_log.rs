@@ -238,27 +238,28 @@ pub fn records_since(baseline: usize) -> Vec<rust_pad_config::problem_log::Probl
     all.into_iter().take(total - baseline).collect()
 }
 
-/// Initialises a temp-backed problem store for unit tests so later
+/// Initialises an in-memory problem store for unit tests so later
 /// calls to [`warn_problem`] / [`info_problem`] actually persist.
 ///
 /// Idempotent: the store is opened once, and a call made while another
-/// thread is opening it waits for that open to finish. Tests that need an
-/// isolated store should not rely on this; they should construct a
-/// `ProblemStore` directly and inspect it. This helper exists so tests can
-/// observe what the code under test logs to the shared process-wide store.
+/// thread is opening it waits for that open to finish. The store lives in
+/// memory, so it starts empty in every test process and leaves no file
+/// behind. Tests that need an isolated store should not rely on this; they
+/// should construct a `ProblemStore` directly and inspect it. This helper
+/// exists so tests can observe what the code under test logs to the shared
+/// process-wide store.
 ///
 /// # Panics
 ///
-/// Panics if the temp store can't be opened.
+/// Panics if the in-memory store can't be opened.
 #[cfg(test)]
 pub fn init_for_tests() {
-    use rust_pad_config::problem_log::ProblemStore;
+    use rust_pad_config::test_storage::SharedMemoryStorage;
     STORE.get_or_init(|| {
-        let tmp = std::env::temp_dir().join(format!(
-            "rust-pad-test-problems-{}.redb",
-            std::process::id()
-        ));
-        Arc::new(ProblemStore::open(&tmp).expect("open the test problem log"))
+        let db = SharedMemoryStorage::new()
+            .open_database()
+            .expect("open the in-memory test database");
+        Arc::new(ProblemStore::from_database(db).expect("open the test problem log"))
     });
 }
 

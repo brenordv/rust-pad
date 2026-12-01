@@ -220,6 +220,16 @@ mod tests {
             .any(|e| matches!(e, FsEvent::Removed(p) if p.file_name() == path.file_name()))
     }
 
+    /// Returns `true` when `events` holds a `Created` or `Modified` event for
+    /// `path`'s file name, compared by name for the reason given on
+    /// [`has_removed_event_for`].
+    fn has_created_or_modified_event_for(events: &[FsEvent], path: &Path) -> bool {
+        events.iter().any(|e| match e {
+            FsEvent::Created(p) | FsEvent::Modified(p) => p.file_name() == path.file_name(),
+            FsEvent::Removed(_) | FsEvent::Rescan => false,
+        })
+    }
+
     #[test]
     fn test_watcher_creation() {
         let watcher = WorkspaceWatcher::new();
@@ -259,23 +269,17 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "hello").expect("write file");
 
-        // Wait for debounce period + some margin
-        std::thread::sleep(Duration::from_millis(800));
-
-        let events = watcher.poll_events();
+        let events = poll_until(&watcher, |events| {
+            has_created_or_modified_event_for(events, &file_path)
+        });
         assert!(
             !events.is_empty(),
             "Should receive events after file creation"
         );
-        // The event should reference our file (as Modified since it exists now).
-        // Compare by file name, not full path: macOS FSEvents reports
-        // canonicalised paths (`/var` → `/private/var`), so the reported path
-        // won't equal the raw temp-dir path verbatim.
-        let has_our_file = events.iter().any(|e| match e {
-            FsEvent::Modified(p) | FsEvent::Created(p) => p.file_name() == file_path.file_name(),
-            _ => false,
-        });
-        assert!(has_our_file, "Events should reference the created file");
+        assert!(
+            has_created_or_modified_event_for(&events, &file_path),
+            "Events should reference the created file, got: {events:?}"
+        );
     }
 
     #[test]
