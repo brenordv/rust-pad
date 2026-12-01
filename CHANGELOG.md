@@ -31,6 +31,11 @@
   were lost too. Settings are now also saved within 30 seconds of a change. Each window saves only the settings it
   changed, so a second rust-pad window (one opened from Explorer while single instance is off) no longer turns the
   first window's open workspace or the single-instance setting back when it saves or closes.
+- **Settings file safety.** A settings file that stops parsing while rust-pad runs is moved to a `.bak` backup at the
+  next settings save and reported in Help > Problems. One that can't be read at startup is left as it is instead of
+  being moved aside, and that session doesn't save settings over it. Settings are synced to disk before they replace
+  the file, so a power cut just after a save no longer leaves an empty settings file, and a window starting while
+  another one saves no longer overwrites that save with defaults.
 - **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the
   tab as saved without the replacement, so closing it asked nothing and the change was lost. Replace All in an
   untitled tab also wasn't picked up by the session autosave until the next keystroke.

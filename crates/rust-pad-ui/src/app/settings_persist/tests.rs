@@ -79,6 +79,23 @@ fn read_saved(path: &Path) -> AppConfig {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+fn messages_since(baseline: usize, needle: &str) -> Vec<String> {
+    crate::problem_log::records_since(baseline)
+        .into_iter()
+        .map(|entry| entry.message)
+        .filter(|message| message.contains(needle))
+        .collect()
+}
+
+fn put_directory_at(path: &Path) {
+    std::fs::create_dir(path).unwrap();
+    std::fs::write(path.join("keep.txt"), "x").unwrap();
+}
+
+fn moved_to(backup: &Path) -> String {
+    format!("so it was moved to {}", backup.display())
+}
+
 const SAVE_FAILED: &str = "Couldn't save settings:";
 const SAVING_AGAIN: &str = "Settings are being saved again.";
 
@@ -556,4 +573,207 @@ fn a_tick_with_nothing_to_save_ends_a_failing_streak() {
     app.maybe_save_settings();
 
     assert_eq!(logged_count(baseline, SAVE_FAILED), 2);
+}
+
+#[test]
+fn a_settings_file_broken_mid_session_is_moved_aside_and_reported() {
+    let _serial = problem_log_test();
+    let baseline = crate::problem_log::snapshot_record_count();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launched_in(dir.path());
+    let backup = dir.path().join("rust-pad.json.bak");
+    std::fs::write(&app.config_path, "not json").unwrap();
+    app.word_wrap = !app.word_wrap;
+
+    app.maybe_save_settings();
+
+    assert_eq!(logged_count(baseline, &moved_to(&backup)), 1);
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), "not json");
+    assert_eq!(read_saved(&app.config_path), app.current_config());
+}
+
+#[test]
+fn a_broken_settings_file_left_in_place_at_load_is_reported_without_a_backup() {
+    let _serial = problem_log_test();
+    let baseline = crate::problem_log::snapshot_record_count();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u2.json");
+    let report = ConfigLoadReport {
+        parse_error: Some("parse failed: boom".to_string()),
+        save_blocked: true,
+        ..ConfigLoadReport::default()
+    };
+
+    report_config_load(&path, &report);
+
+    let file_notice = format!("Settings file {} could not be read", path.display());
+    assert_eq!(
+        messages_since(baseline, &file_notice),
+        vec![format!(
+            "Settings file {} could not be read and was reset to defaults (parse failed: boom). \
+             The file was left in place.",
+            path.display()
+        )]
+    );
+    let blocked_notice = format!(
+        "to protect the broken settings file {}, which was left in place. Fix or delete it, then \
+         restart rust-pad.",
+        path.display()
+    );
+    assert_eq!(logged_count(baseline, &blocked_notice), 1);
+}
+
+#[test]
+fn a_broken_settings_file_moved_aside_at_load_is_reported_with_its_backup() {
+    let _serial = problem_log_test();
+    let baseline = crate::problem_log::snapshot_record_count();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u3.json");
+    let report = ConfigLoadReport {
+        parse_error: Some("parse failed: boom".to_string()),
+        ..ConfigLoadReport::default()
+    };
+
+    report_config_load(&path, &report);
+
+    assert_eq!(
+        messages_since(baseline, &path.display().to_string()),
+        vec![format!(
+            "Settings file {} could not be read and was reset to defaults (parse failed: boom). \
+             The previous file was kept as a .bak backup.",
+            path.display()
+        )]
+    );
+}
+
+#[test]
+fn a_theme_reset_at_load_is_reported_alone() {
+    let _serial = problem_log_test();
+    let baseline = crate::problem_log::snapshot_record_count();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u8.json");
+    let previous = format!("Gone {}", Uuid::new_v4());
+    let report = ConfigLoadReport {
+        theme_reset: Some(previous.clone()),
+        ..ConfigLoadReport::default()
+    };
+
+    report_config_load(&path, &report);
+
+    assert_eq!(
+        messages_since(baseline, &previous),
+        vec![format!(
+            "Theme '{previous}' from the settings file no longer exists; using System instead"
+        )]
+    );
+    assert!(messages_since(baseline, &path.display().to_string()).is_empty());
+}
+
+#[test]
+fn a_move_aside_during_a_failing_streak_is_reported() {
+    let _serial = problem_log_test();
+    let baseline = crate::problem_log::snapshot_record_count();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launched_in(dir.path());
+    let backup = dir.path().join("rust-pad.json.bak");
+    let temp = AppConfig::save_temp_path_for_tests(&app.config_path);
+    put_directory_at(&app.config_path);
+    app.word_wrap = !app.word_wrap;
+    app.maybe_save_settings();
+    std::fs::remove_dir_all(&app.config_path).unwrap();
+    std::fs::write(&app.config_path, "not json").unwrap();
+    put_directory_at(&temp);
+
+    app.maybe_save_settings();
+    let reported_while_failing = logged_count(baseline, &moved_to(&backup));
+    let backup_text = std::fs::read_to_string(&backup).unwrap();
+    std::fs::remove_dir_all(&temp).unwrap();
+    app.maybe_save_settings();
+
+    assert_eq!(reported_while_failing, 1);
+    assert_eq!(backup_text, "not json");
+    assert_eq!(logged_count(baseline, &moved_to(&backup)), 1);
+    assert_eq!(read_saved(&app.config_path), app.current_config());
+}
+
+#[test]
+fn a_move_aside_during_a_single_instance_toggle_is_reported() {
+    let _serial = problem_log_test();
+    let baseline = crate::problem_log::snapshot_record_count();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launched_in(dir.path());
+    app.instance_dir = None;
+    let backup = dir.path().join("rust-pad.json.bak");
+    std::fs::write(&app.config_path, "not json").unwrap();
+    put_directory_at(&AppConfig::save_temp_path_for_tests(&app.config_path));
+
+    app.set_single_instance(true);
+
+    assert_eq!(logged_count(baseline, &moved_to(&backup)), 1);
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), "not json");
+}
+
+#[test]
+fn an_unreadable_settings_file_at_load_is_reported_and_left_in_place() {
+    let _serial = problem_log_test();
+    let baseline = crate::problem_log::snapshot_record_count();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u6.json");
+    let report = ConfigLoadReport {
+        read_error: Some("access denied".to_string()),
+        save_blocked: true,
+        ..ConfigLoadReport::default()
+    };
+
+    report_config_load(&path, &report);
+
+    assert_eq!(
+        messages_since(baseline, &path.display().to_string()),
+        vec![format!(
+            "Settings file {} could not be read (access denied). rust-pad is using the default \
+             settings, left the file as it is, and won't save settings changes this session. Fix \
+             access to the file (its permissions, or a program holding it open), then restart \
+             rust-pad.",
+            path.display()
+        )]
+    );
+}
+
+#[test]
+fn a_window_loaded_from_an_unreadable_file_never_writes_it() {
+    use eframe::App as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rust-pad.json");
+    put_directory_at(&path);
+    let (_, report) = AppConfig::load_or_create_with_report(&path);
+    assert!(report.read_error.is_some());
+    assert!(report.save_blocked);
+    let mut app = launched_in(dir.path());
+    app.config_save_blocked = report.save_blocked;
+    app.instance_dir = None;
+    std::fs::remove_dir_all(&path).unwrap();
+    let other_window = AppConfig {
+        recent_files: vec!["other.txt".to_string()],
+        word_wrap: true,
+        ..AppConfig::default()
+    };
+    other_window.save(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    app.show_line_numbers = !app.show_line_numbers;
+    app.recent_files.track(&dir.path().join("mine.txt"));
+
+    app.maybe_save_settings();
+    app.set_single_instance(true);
+    app.on_exit();
+
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!dir.path().join("rust-pad.json.bak").exists());
+    let (_, fresh) = AppConfig::load_or_create_with_report(&path);
+    assert_eq!(fresh.read_error, None);
+    assert!(!fresh.save_blocked);
+    let mut unblocked = launched_in(dir.path());
+    unblocked.show_line_numbers = !unblocked.show_line_numbers;
+    unblocked.maybe_save_settings();
+    assert_ne!(std::fs::read(&path).unwrap(), before);
 }

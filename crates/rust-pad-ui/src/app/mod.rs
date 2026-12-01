@@ -200,8 +200,9 @@ pub struct App {
     pub auto_save: AutoSaveController,
     pub recent_files: RecentFilesManager,
     config_path: PathBuf,
-    /// Set when the unparsable settings file could not be moved aside at
-    /// load time; saving must be skipped so the original is never clobbered.
+    /// Set when the settings file was left in place at load (unreadable, or
+    /// unparsable and not moved aside); saving is skipped for the session so
+    /// its defaults never replace the file's settings.
     config_save_blocked: bool,
     /// What this window last saved to the settings file, and whether saving
     /// is failing.
@@ -545,24 +546,7 @@ impl App {
             AppConfig::config_path()
         };
         let (app_config, config_report) = AppConfig::load_or_create_with_report(&config_path);
-        if let Some(parse_error) = &config_report.parse_error {
-            crate::problem_log::warn_problem(&format!(
-                "Settings file {} could not be read and was reset to defaults ({parse_error}). \
-                 The previous file was kept as a .bak backup.",
-                config_path.display()
-            ));
-        }
-        if let Some(previous) = &config_report.theme_reset {
-            crate::problem_log::info_problem(&format!(
-                "Theme '{previous}' from the settings file no longer exists; using System instead"
-            ));
-        }
-        if config_report.save_blocked {
-            crate::problem_log::warn_problem(
-                "The broken settings file could not be moved aside; settings changes will NOT \
-                 be saved this session to protect it",
-            );
-        }
+        settings_persist::report_config_load(&config_path, &config_report);
 
         let theme_ctrl = ThemeController::new(
             &app_config.current_theme,
@@ -1978,7 +1962,10 @@ impl eframe::App for App {
 
         let config = self.current_config();
         if self.config_save_blocked {
-            tracing::warn!("Config save suppressed: broken settings file could not be moved aside");
+            tracing::warn!(
+                path = %self.config_path.display(),
+                "Settings not saved at exit: the settings file was left in place at load"
+            );
         } else if let Err(e) = self.write_settings(config) {
             crate::problem_log::warn_problem(&format!("Failed to save config on exit: {e:#}"));
         }

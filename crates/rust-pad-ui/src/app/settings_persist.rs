@@ -1,13 +1,69 @@
 //! Building the saved settings from the live app, the periodic settings save,
-//! and the single-instance setting, which is saved the moment it changes.
-//! Every save writes only the settings this window changed since its last
-//! save, so one window never writes back its stale copy of a setting another
-//! window changed.
+//! the single-instance setting, which is saved the moment it changes, and the
+//! notices about how the settings file loaded. Every save writes only the
+//! settings this window changed since its last save, so one window never
+//! writes back its stale copy of a setting another window changed.
 
-use rust_pad_config::AppConfig;
+use std::path::Path;
+
+use rust_pad_config::{
+    AppConfig, ConfigLoadReport, SettingsMovedAsideUnsaved, SettingsSaveOutcome,
+};
 
 use super::App;
+use crate::problem_log::{info_problem, warn_problem};
 use crate::single_instance::{self, InstanceRole, LockOutcome, WantingReason};
+
+/// Records in Help > Problems what degraded while loading the settings file
+/// at `config_path`, as `report` describes, with what the user can do.
+pub(crate) fn report_config_load(config_path: &Path, report: &ConfigLoadReport) {
+    let path = config_path.display();
+    if let Some(read_error) = &report.read_error {
+        warn_problem(&format!(
+            "Settings file {path} could not be read ({read_error}). rust-pad is using the default \
+             settings, left the file as it is, and won't save settings changes this session. Fix \
+             access to the file (its permissions, or a program holding it open), then restart \
+             rust-pad."
+        ));
+    } else if let Some(parse_error) = &report.parse_error {
+        let kept = if report.save_blocked {
+            "The file was left in place."
+        } else {
+            "The previous file was kept as a .bak backup."
+        };
+        warn_problem(&format!(
+            "Settings file {path} could not be read and was reset to defaults ({parse_error}). \
+             {kept}"
+        ));
+    }
+    if let Some(previous) = &report.theme_reset {
+        info_problem(&format!(
+            "Theme '{previous}' from the settings file no longer exists; using System instead"
+        ));
+    }
+    if report.save_blocked && report.read_error.is_none() {
+        warn_problem(&format!(
+            "Settings changes will NOT be saved this session, to protect the broken settings file \
+             {path}, which was left in place. Fix or delete it, then restart rust-pad."
+        ));
+    }
+}
+
+/// Records in Help > Problems that the unparsable settings file at
+/// `config_path` was moved to `backup`, and whether this window's settings
+/// were then saved in its place.
+fn report_moved_aside(config_path: &Path, backup: &Path, parse_error: &str, saved: bool) {
+    let outcome = if saved {
+        " and this window's settings were saved in its place."
+    } else {
+        "; this window's settings couldn't be saved in its place yet."
+    };
+    warn_problem(&format!(
+        "Settings file {} could not be parsed ({parse_error}), so it was moved to {}{outcome}",
+        config_path.display(),
+        backup.display()
+    ));
+}
 
 /// What this window last saved to the settings file, and whether saving is
 /// failing.
@@ -99,10 +155,12 @@ impl App {
     /// "on" finds the lock already held. Turning it off saves before releasing
     /// the lock, so a launch that takes the lock next reads "off"; when that
     /// save fails, the setting stays on and the lock is kept. While saving is
-    /// blocked, the settings file can't be parsed and every launch reads it as
-    /// off, so turning off releases the lock without a save. Requests the
-    /// reader still held are applied by this window. A closing window keeps
-    /// its role.
+    /// blocked, the settings file couldn't be read or parsed at load. A launch
+    /// that still finds it that way reads single instance as off
+    /// ([`AppConfig::peek_single_instance`] returns `false` when the read or
+    /// the parse fails), so turning off releases the lock without a save.
+    /// Requests the reader still held are applied by this window. A closing
+    /// window keeps its role.
     pub(crate) fn set_single_instance(&mut self, on: bool) {
         match (&self.instance, on) {
             (InstanceRole::Closing(_), _)
@@ -204,17 +262,35 @@ impl App {
     /// Writes `config` to the settings file, saving only the settings that
     /// differ from what this window last saved and keeping the file's value
     /// for the rest. A success ends a failing streak and says so in
-    /// Help > Problems.
+    /// Help > Problems. A save that moved an unparsable settings file aside
+    /// reports it in Help > Problems, whether or not the save then succeeded.
     ///
     /// # Errors
     ///
     /// Returns the error from [`AppConfig::save_changes`]; nothing counts as
     /// saved then.
     pub(crate) fn write_settings(&mut self, config: AppConfig) -> anyhow::Result<()> {
-        config.save_changes(self.settings_save.last_saved.as_ref(), &self.config_path)?;
+        let outcome = match config
+            .save_changes(self.settings_save.last_saved.as_ref(), &self.config_path)
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if let Some(moved) = e.downcast_ref::<SettingsMovedAsideUnsaved>() {
+                    report_moved_aside(&self.config_path, &moved.backup, &moved.parse_error, false);
+                }
+                return Err(e);
+            }
+        };
         self.settings_save.last_saved = Some(config);
+        match outcome {
+            SettingsSaveOutcome::Saved => {}
+            SettingsSaveOutcome::MovedAside {
+                backup,
+                parse_error,
+            } => report_moved_aside(&self.config_path, &backup, &parse_error, true),
+        }
         if std::mem::take(&mut self.settings_save.failing) {
-            crate::problem_log::info_problem("Settings are being saved again.");
+            info_problem("Settings are being saved again.");
         }
         Ok(())
     }
