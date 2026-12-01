@@ -39,7 +39,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use eframe::egui::{RawInput, RequestRepaintInfo, ViewportId, ViewportInfo};
@@ -65,7 +65,7 @@ mod tests {
 
     /// Runs `eframe::App::logic` on `app` in one pass of a minimized window,
     /// the pass eframe runs when the window shows no UI.
-    fn run_minimized_logic(app: &mut App, ctx: &egui::Context) {
+    pub(crate) fn run_minimized_logic(app: &mut App, ctx: &egui::Context) {
         let _logic_output = ctx.run_logic(&minimized_window(), |ctx| {
             eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest());
         });
@@ -87,7 +87,7 @@ mod tests {
 
     /// Runs `eframe::App::logic` on `app` in one minimized pass on a settled
     /// context, and returns the repaint requests that pass made.
-    fn repaint_requests_from_minimized_logic(app: &mut App) -> Vec<RequestRepaintInfo> {
+    pub(crate) fn repaint_requests_from_minimized_logic(app: &mut App) -> Vec<RequestRepaintInfo> {
         let ctx = settled_context();
         let requests: Arc<Mutex<Vec<RequestRepaintInfo>>> = Arc::default();
         let sink = Arc::clone(&requests);

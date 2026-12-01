@@ -1748,6 +1748,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.instance_tick(ctx);
         self.flush_tick(ctx);
+        self.auto_save_tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1912,9 +1913,6 @@ impl eframe::App for App {
 
         // Workspace filesystem watcher: apply pending events to the tree
         self.tick_workspace_watcher();
-
-        // Auto-save file-backed documents
-        self.auto_save.tick(&mut self.tabs);
 
         self.problems_unread = crate::problem_log::unread_count();
 
@@ -3632,7 +3630,7 @@ mod tests {
         let mut app = test_app();
         // auto_save is disabled by default in test_app
         assert!(!app.auto_save.enabled);
-        assert!(!app.auto_save.tick(&mut app.tabs));
+        assert!(!app.auto_save.tick(&mut app.tabs, &[]));
     }
 
     #[test]
@@ -3642,7 +3640,7 @@ mod tests {
         app.tabs.active_doc_mut().modified = true;
         app.auto_save.enabled = true;
         app.auto_save.interval_secs = 0; // trigger immediately
-        app.auto_save.tick(&mut app.tabs);
+        app.auto_save.tick(&mut app.tabs, &[]);
         // No file_path, so auto_save should skip; doc still modified
         assert!(app.tabs.active_doc().modified);
     }

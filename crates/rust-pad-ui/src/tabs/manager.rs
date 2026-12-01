@@ -1,4 +1,5 @@
 /// Tab manager for handling multiple open documents.
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rust_pad_core::document::Document;
@@ -6,6 +7,7 @@ use rust_pad_core::encoding::LineEnding;
 use rust_pad_core::history::{HistoryConfig, PersistenceLayer};
 
 use super::split::{PaneId, PaneTabSplit};
+use crate::problem_log::{info_problem, warn_problem};
 
 /// Default line ending policy for new documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,8 @@ pub struct TabManager {
     pub default_line_ending: DefaultLineEnding,
     /// Default zoom multiplier for new documents.
     pub default_zoom_level: f32,
+    /// Ids of the documents whose last undo-history flush failed.
+    history_flush_failing: HashSet<u64>,
 }
 
 impl Default for TabManager {
@@ -91,6 +95,7 @@ impl TabManager {
             default_extension: String::new(),
             default_line_ending: DefaultLineEnding::System,
             default_zoom_level: 1.0,
+            history_flush_failing: HashSet::new(),
         }
     }
 
@@ -106,6 +111,7 @@ impl TabManager {
             default_extension: String::new(),
             default_line_ending: DefaultLineEnding::System,
             default_zoom_level: 1.0,
+            history_flush_failing: HashSet::new(),
         }
     }
 
@@ -438,13 +444,47 @@ impl TabManager {
     }
 
     /// Flushes undo history for all open documents to disk.
+    ///
+    /// A document whose flush fails is retried at every call. The first failure
+    /// of such a streak is recorded in Help > Problems and the rest only in the
+    /// log; the first flush that works again ends the streak and says so in
+    /// Help > Problems.
     pub fn flush_all_history(&mut self) {
+        self.flush_all_history_with(Document::flush_history);
+    }
+
+    /// [`Self::flush_all_history`], with `flush` writing one document's undo
+    /// history.
+    fn flush_all_history_with(
+        &mut self,
+        mut flush: impl FnMut(&mut Document) -> anyhow::Result<()>,
+    ) {
+        let was_failing = std::mem::take(&mut self.history_flush_failing);
         for doc in &mut self.documents {
-            if let Err(e) = doc.flush_history() {
-                crate::problem_log::warn_problem(&format!(
-                    "Failed to flush history for '{}': {e}",
-                    doc.title
-                ));
+            match flush(doc) {
+                Ok(()) if was_failing.contains(&doc.id) => {
+                    info_problem(&format!(
+                        "Undo history for '{}' is no longer failing to save.",
+                        doc.title
+                    ));
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    if was_failing.contains(&doc.id) {
+                        tracing::warn!(
+                            file = %doc.title,
+                            error = %format!("{e:#}"),
+                            "Failed to flush history (still failing)"
+                        );
+                    } else {
+                        warn_problem(&format!(
+                            "Failed to flush history for '{}': {e:#}. rust-pad keeps trying while \
+                             the tab is open and says here when it works again.",
+                            doc.title
+                        ));
+                    }
+                    self.history_flush_failing.insert(doc.id);
+                }
             }
         }
     }
@@ -671,6 +711,7 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::logged_count;
 
     #[test]
     fn test_new_tab_manager() {
@@ -1728,5 +1769,83 @@ mod tests {
             .iter()
             .any(|&i| tm.documents[i].pinned);
         assert!(!any_pinned, "all tabs should be unpinned after roundtrip");
+    }
+
+    // ── flush_all_history: failing streaks ─────────────────────────
+
+    fn manager_with_title(title: &str) -> TabManager {
+        let mut tm = TabManager::new();
+        tm.documents[0].title = title.to_string();
+        tm
+    }
+
+    #[test]
+    fn a_failing_history_flush_is_reported_once_with_its_cause_while_it_keeps_failing() {
+        crate::problem_log::init_for_tests();
+        let mut tm = manager_with_title("flush-streak-cause.txt");
+        let baseline = crate::problem_log::snapshot_record_count();
+
+        tm.flush_all_history_with(|_| {
+            Err(anyhow::anyhow!("disk full").context("Failed to flush history to disk"))
+        });
+        tm.flush_all_history_with(|_| Err(anyhow::anyhow!("access denied")));
+        tm.flush_all_history_with(|_| Err(anyhow::anyhow!("access denied")));
+
+        assert_eq!(
+            (
+                logged_count(baseline, "'flush-streak-cause.txt'"),
+                logged_count(
+                    baseline,
+                    "'flush-streak-cause.txt': Failed to flush history to disk: disk full"
+                ),
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn a_history_flush_that_works_again_reports_recovery_and_a_later_failure_again() {
+        crate::problem_log::init_for_tests();
+        let mut tm = manager_with_title("flush-streak-recovery.txt");
+        let baseline = crate::problem_log::snapshot_record_count();
+
+        tm.flush_all_history_with(|_| Err(anyhow::anyhow!("disk full")));
+        tm.flush_all_history_with(|_| Ok(()));
+        tm.flush_all_history_with(|_| Err(anyhow::anyhow!("disk full")));
+
+        assert_eq!(
+            (
+                logged_count(
+                    baseline,
+                    "Failed to flush history for 'flush-streak-recovery.txt'"
+                ),
+                logged_count(
+                    baseline,
+                    "Undo history for 'flush-streak-recovery.txt' is no longer failing"
+                ),
+            ),
+            (2, 1)
+        );
+    }
+
+    #[test]
+    fn each_document_starts_its_own_history_flush_streak() {
+        crate::problem_log::init_for_tests();
+        let mut tm = manager_with_title("flush-streak-first.txt");
+        tm.new_tab();
+        tm.active_doc_mut().title = "flush-streak-second.txt".to_string();
+        let baseline = crate::problem_log::snapshot_record_count();
+
+        tm.flush_all_history_with(|_| Err(anyhow::anyhow!("disk full")));
+        tm.flush_all_history_with(|_| Err(anyhow::anyhow!("disk full")));
+        tm.flush_all_history_with(|_| Err(anyhow::anyhow!("disk full")));
+
+        assert_eq!(
+            (
+                logged_count(baseline, "'flush-streak-first.txt'"),
+                logged_count(baseline, "'flush-streak-second.txt'"),
+            ),
+            (1, 1)
+        );
     }
 }

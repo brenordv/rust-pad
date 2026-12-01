@@ -2,7 +2,9 @@
 //!
 //! Encapsulates the live-monitoring timer that was previously in `App`.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use rust_pad_core::document::Document;
 
 use crate::io_worker::PendingSave;
 use crate::tabs::TabManager;
@@ -15,6 +17,21 @@ use crate::tabs::TabManager;
 /// than the one recorded right after the write. See
 /// <https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times>.
 const SELF_WRITE_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether `doc`'s file changed on disk since the document last recorded the
+/// file's modification time: `on_disk`, the file's time now, is later than
+/// that baseline, and the app didn't write the file itself within
+/// [`SELF_WRITE_GRACE`]. A file whose time couldn't be read (`None`), or a
+/// document with no recorded time, counts as unchanged.
+pub(crate) fn changed_on_disk(doc: &Document, on_disk: Option<SystemTime>) -> bool {
+    let (Some(current), Some(known)) = (on_disk, doc.last_known_mtime) else {
+        return false;
+    };
+    current > known
+        && doc
+            .last_self_write
+            .is_none_or(|written_at| written_at.elapsed() >= SELF_WRITE_GRACE)
+}
 
 /// Owns the live file monitoring timer for the application.
 pub struct LiveMonitorController {
@@ -138,6 +155,8 @@ impl LiveMonitorController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::AutoSaveController;
+    use crate::test_support::edited_file;
 
     #[test]
     fn test_new_creates_controller() {
@@ -353,5 +372,37 @@ mod tests {
             Some(current),
             "the baseline should advance to the current mtime"
         );
+    }
+
+    fn overdue_monitor() -> LiveMonitorController {
+        let mut ctrl = LiveMonitorController::new();
+        ctrl.last_check = Instant::now() - Duration::from_secs(5);
+        ctrl
+    }
+
+    #[test]
+    fn a_file_auto_save_left_unwritten_is_flagged_by_the_live_monitor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tabs, path) = edited_file(dir.path(), "changed.txt");
+        std::fs::write(&path, "another program").unwrap();
+        let on_disk = std::fs::metadata(&path).unwrap().modified().unwrap();
+        tabs.active_doc_mut().last_known_mtime = Some(on_disk - Duration::from_secs(10));
+        AutoSaveController::new(true, 0).tick(&mut tabs, &[]);
+
+        overdue_monitor().tick(&mut tabs, &[], None);
+
+        assert!(tabs.active_doc().external_change_detected);
+    }
+
+    #[test]
+    fn the_live_monitor_takes_an_earlier_auto_save_for_its_own_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tabs, _path) = edited_file(dir.path(), "auto-saved.txt");
+        AutoSaveController::new(true, 0).tick(&mut tabs, &[]);
+        tabs.active_doc_mut().last_self_write = Some(Instant::now() - Duration::from_secs(10));
+
+        overdue_monitor().tick(&mut tabs, &[], None);
+
+        assert!(!tabs.active_doc().external_change_detected);
     }
 }

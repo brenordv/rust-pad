@@ -1,8 +1,25 @@
 //! Helpers shared by the crate's tests.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
+
+use crate::tabs::TabManager;
+
+/// Writes "on disk" to `name` in `dir`, opens it in a new tab manager and
+/// types "edited " at its start, so the tab is modified.
+///
+/// # Panics
+///
+/// Panics if the file can't be written or opened.
+pub(crate) fn edited_file(dir: &Path, name: &str) -> (TabManager, PathBuf) {
+    let path = dir.join(name);
+    std::fs::write(&path, "on disk").unwrap();
+    let mut tabs = TabManager::new();
+    tabs.open_file(&path).unwrap();
+    tabs.active_doc_mut().insert_text("edited ");
+    (tabs, path)
+}
 
 /// Publishes `body` into a launch-request `inbox` the way a launch does,
 /// written to `<id>.tmp` and then renamed to `<id>.req`, so a running reader
@@ -15,6 +32,16 @@ pub(crate) fn publish_request(inbox: &Path, id: Uuid, body: &[u8]) {
     let temp = inbox.join(format!("{id}.tmp"));
     std::fs::write(&temp, body).unwrap();
     std::fs::rename(&temp, inbox.join(format!("{id}.req"))).unwrap();
+}
+
+/// Counts the Help > Problems records added since `baseline` (a
+/// [`crate::problem_log::snapshot_record_count`]) whose message contains
+/// `needle`.
+pub(crate) fn logged_count(baseline: usize, needle: &str) -> usize {
+    crate::problem_log::records_since(baseline)
+        .iter()
+        .filter(|entry| entry.message.contains(needle))
+        .count()
 }
 
 /// Maps the named UI weight families onto egui's default proportional list,

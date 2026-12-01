@@ -11,7 +11,7 @@ use crate::app::activity_bar::ActivityAction;
 use crate::app::tests::test_app;
 use crate::app::StartupArgs;
 use crate::single_instance::{FallbackReason, ForwardRequest, InstanceGuard};
-use crate::test_support::publish_request;
+use crate::test_support::{logged_count, publish_request};
 
 /// Serializes the tests that look for a message in the shared problem log,
 /// so one can't pass on a record another wrote.
@@ -59,13 +59,6 @@ fn logged_since(baseline: usize, needle: &str) -> bool {
     crate::problem_log::records_since(baseline)
         .iter()
         .any(|entry| entry.message.contains(needle))
-}
-
-fn logged_count(baseline: usize, needle: &str) -> usize {
-    crate::problem_log::records_since(baseline)
-        .iter()
-        .filter(|entry| entry.message.contains(needle))
-        .count()
 }
 
 /// An app in `dir` whose current settings count as saved, as after a launch.

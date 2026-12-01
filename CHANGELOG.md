@@ -44,8 +44,14 @@
 - **The session autosave keeps running while rust-pad is minimized.** The 30-second session autosave of unsaved tabs,
   settings, cursor positions and undo history paused while the window was minimized, so a change made just before
   minimizing was lost if Windows restarted or rust-pad was killed before the window was restored. It now runs while
-  minimized too, except on Wayland, where a minimized window isn't woken. Auto-save of file-backed documents still
-  waits until the window is restored.
+  minimized too, except on Wayland, where a minimized window isn't woken. Auto-save of opened files (Settings >
+  Auto-Save) now also runs while rust-pad is minimized, and it no longer writes over a file another program changed:
+  it waits until you answer the File Changed on Disk question, also while the window is open. Until then that tab's
+  changes are kept only in the open tab.
+- **A failing undo-history save or auto-save is reported once.** Help > Problems got a new entry every 30 seconds,
+  or at every auto-save interval, for as long as saving a tab's undo history or auto-saving its file kept failing,
+  also while rust-pad was minimized. It now gets one entry when the failure starts and, when a later try works, one
+  saying so.
 - **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the
   tab as saved without the replacement, so closing it asked nothing and the change was lost. Replace All in an
   untitled tab also wasn't picked up by the session autosave until the next keystroke.
