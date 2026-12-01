@@ -507,6 +507,152 @@ fn the_scroll_range_of_a_wide_row_stays_after_it_scrolls_out_of_view() {
     );
 }
 
+fn badge_row_fingerprint(harness: &Harness, text: &str) -> RowFingerprint {
+    RowFingerprint {
+        content_version: harness.doc.content_version,
+        char_start: 0,
+        char_end: text.chars().count(),
+    }
+}
+
+fn kept_badge_cells(harness: &mut Harness, fingerprint: RowFingerprint) -> Option<Arc<Vec<f32>>> {
+    let cell = harness.cell_width();
+    get_render_cache(&mut harness.doc.render_cache).get_badge_row(0, fingerprint, cell)
+}
+
+#[test]
+fn a_click_on_a_badge_row_maps_by_the_cells_kept_for_it() {
+    let mut harness = harness(BADGE_ROW);
+    harness.special_chars = true;
+    harness.frame(vec![]);
+    let cell = harness.cell_width();
+    let fingerprint = badge_row_fingerprint(&harness, BADGE_ROW);
+    let cells = EditorWidget::compute_x_positions(BADGE_ROW, cell, cell * BADGE_CHAR_FACTOR);
+    let kept = kept_badge_cells(&mut harness, fingerprint);
+    let scaled: Vec<f32> = cells.iter().map(|x| 2.0 * x).collect();
+    let pos = Pos2::new(harness.text_left() + scaled[2] + 1.0, row_y(&harness, 0));
+    harness.frame(vec![Event::PointerMoved(pos)]);
+    harness.frame(vec![Harness::press(pos, Modifiers::NONE, true)]);
+    get_render_cache(&mut harness.doc.render_cache).insert_badge_row(
+        0,
+        fingerprint,
+        cell,
+        Arc::new(scaled),
+    );
+
+    harness.frame(vec![Harness::press(pos, Modifiers::NONE, false)]);
+
+    assert_eq!(kept.as_deref(), Some(&cells));
+    assert_eq!(harness.doc.cursor.position, Position::new(0, 2));
+}
+
+#[test]
+fn a_click_on_a_badge_row_lands_on_the_same_cell_from_kept_and_computed_cells() {
+    let mut harness = harness(BADGE_ROW);
+    harness.special_chars = true;
+    harness.frame(vec![]);
+    let cells = badge_cells(&harness, BADGE_ROW);
+    let on_6 = Pos2::new(cells[6] + 0.25 * (cells[7] - cells[6]), row_y(&harness, 0));
+    let from_kept = click_caret(&mut harness, on_6);
+    harness.frame(vec![Event::PointerMoved(on_6)]);
+    harness.frame(vec![Harness::press(on_6, Modifiers::NONE, true)]);
+    harness.doc.cursor.clear_selection();
+    harness.doc.cursor.position = Position::new(0, BADGE_ROW.chars().count());
+    harness.doc.insert_text("y");
+    let edited = format!("{BADGE_ROW}y");
+    let fingerprint = badge_row_fingerprint(&harness, &edited);
+    let kept_before_the_release = kept_badge_cells(&mut harness, fingerprint);
+
+    harness.frame(vec![Harness::press(on_6, Modifiers::NONE, false)]);
+
+    assert!(kept_before_the_release.is_none());
+    assert_eq!(
+        [from_kept, harness.doc.cursor.position],
+        [Position::new(0, 6); 2]
+    );
+}
+
+#[test]
+fn a_click_right_after_word_wrap_turns_on_maps_by_the_segment_under_the_pointer() {
+    let row_chars = Harness::with_app_fonts("", 300.0).chars_per_row();
+    let text = format!("{}\n{BADGE_ROW}", "x".repeat(row_chars + 10));
+    let mut harness = Harness::with_app_fonts(&text, 300.0).highlighted();
+    harness.special_chars = true;
+    harness.frame(vec![]);
+    let cell = harness.cell_width();
+    let line_start = harness.doc.buffer.line_to_char(1).unwrap();
+    let badge_line = RowFingerprint {
+        content_version: harness.doc.content_version,
+        char_start: line_start,
+        char_end: line_start + BADGE_ROW.chars().count(),
+    };
+    let kept_under_key_1 = get_render_cache(&mut harness.doc.render_cache)
+        .get_badge_row(1, badge_line, cell)
+        .is_some();
+    let pos = Pos2::new(harness.text_left() + 7.25 * cell, row_y(&harness, 1));
+    harness.frame(vec![Event::PointerMoved(pos)]);
+    harness.frame(vec![Harness::press(pos, Modifiers::NONE, true)]);
+    harness.word_wrap = true;
+
+    harness.frame(vec![Harness::press(pos, Modifiers::NONE, false)]);
+
+    assert!(kept_under_key_1);
+    assert_eq!(harness.doc.cursor.position, Position::new(0, row_chars + 7));
+}
+
+#[test]
+fn a_wrapped_badge_row_places_the_caret_and_clicks_on_its_second_segment_cells() {
+    let row_chars = Harness::with_app_fonts("", 300.0).chars_per_row();
+    let second = "ab\u{A0}cd";
+    let text = format!("{}{second}", "x".repeat(row_chars));
+    let mut harness = Harness::with_app_fonts(&text, 300.0).highlighted();
+    harness.word_wrap = true;
+    harness.special_chars = true;
+    harness.frame(vec![]);
+    let cells = badge_cells(&harness, second);
+    let on_4 = Pos2::new(cells[4] + 0.25 * (cells[5] - cells[4]), row_y(&harness, 1));
+
+    let caret = caret_drawn_at(&mut harness, 0, row_chars + 3);
+    let click = click_caret(&mut harness, on_4);
+
+    assert!(
+        caret.is_some_and(|x| (x - cells[3]).abs() < PX),
+        "{caret:?}"
+    );
+    assert_eq!(click, Position::new(0, row_chars + 4));
+}
+
+#[test]
+fn a_badge_row_under_the_horizontal_scrollbar_settles_without_repaint_requests() {
+    let wide_line = 20;
+    let text = format!("{}{}", "a\n".repeat(wide_line), "\u{A0}".repeat(20));
+    let mut harness = Harness::with_app_fonts(&text, 300.0).highlighted();
+    harness.special_chars = true;
+    let line_height = harness.line_height();
+    let rect = harness.editor_rect;
+    let top_from_view = rect.height() - 0.5 * SCROLLBAR_WIDTH;
+    harness.doc.scroll_y = wide_line as f32 - top_from_view / line_height;
+    let row_top = rect.min.y + (wide_line as f32 - harness.doc.scroll_y) * line_height;
+    assert!(harness.doc.scroll_y > 0.0);
+    assert!(row_top > rect.max.y - SCROLLBAR_WIDTH && row_top < rect.max.y);
+    harness.auto_focus = false;
+
+    for _ in 0..8 {
+        harness.frame(vec![]);
+    }
+    let settled = !harness.requested_repaint();
+    harness.doc.scroll_x = 1e9;
+    harness.frame(vec![]);
+    let first_range = harness.doc.scroll_x;
+    harness.doc.scroll_x = 1e9;
+    harness.frame(vec![]);
+    let second_range = harness.doc.scroll_x;
+
+    assert!(settled);
+    assert!(first_range > 0.0, "{first_range}");
+    assert!((first_range - second_range).abs() < f32::EPSILON);
+}
+
 #[test]
 fn turning_special_chars_on_and_off_without_an_edit_moves_badge_row_geometry_with_it() {
     let mut harness = harness(BADGE_LINK_ROW);

@@ -75,6 +75,10 @@
   Ctrl+Click were placed on a fixed character grid and drifted from the text, by most of a character per emoji. They
   now follow the drawn characters, and horizontal scrolling reaches the end of such a line. With word wrap on, a
   wrapped row holding emoji can still run past the right edge.
+- **Word wrap no longer hides the last character of a line one character longer than a multiple of the row width.**
+  On such a line, followed by another, the last character was not drawn, nor the end-of-line marker that Show Special
+  Characters adds, and a click where they belonged landed on the next line. The character now starts a row of its
+  own.
 - **Renaming a file in the workspace sidebar no longer leaves a copy under the old name.** If the file was open
   in a tab, the tab kept pointing at the old name, so the next save (or auto-save) wrote the old file back next
   to the renamed one. Open tabs now follow a sidebar rename, including files inside a renamed folder, and the tab

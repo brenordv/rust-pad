@@ -54,7 +54,7 @@ pub(super) enum RowX {
     },
     /// A row drawn char by char on special-character badge cells. Column `i`
     /// starts at `positions[i]`, and the last value is the row's end.
-    Badges(Vec<f32>),
+    Badges(Arc<Vec<f32>>),
 }
 
 impl RowX {
@@ -168,7 +168,7 @@ struct RowSpan<'b> {
 /// chars [`line_content_string`] copies, so a column bound counted here
 /// indexes into that copy. A `'\r'` before the `'\n'` stays counted;
 /// [`TextBuffer::line_len_chars`] drops it along with the `'\n'`.
-fn chars_without_newline(slice: RopeSlice<'_>) -> usize {
+pub(super) fn chars_without_newline(slice: RopeSlice<'_>) -> usize {
     slice.len_chars() - usize::from(rope_slice_ends_with_newline(slice))
 }
 
@@ -325,6 +325,10 @@ impl<'a> EditorWidget<'a> {
     /// Returns the geometry of the segment `info`: its badge cells when
     /// special characters are shown and the segment holds a badge char,
     /// otherwise the galley [`Self::row_galley`] draws it with.
+    ///
+    /// Badge cells are computed from the segment's text and, when the
+    /// segment has a cache key, kept in the render cache for its text and
+    /// `char_width`.
     pub(super) fn segment_row_x(
         &mut self,
         ctx: &egui::Context,
@@ -333,13 +337,33 @@ impl<'a> EditorWidget<'a> {
         info: &LineSegmentInfo<'_>,
     ) -> RowX {
         if self.show_special_chars && Self::line_has_badges(info.content) {
-            return RowX::Badges(Self::compute_x_positions(
+            let cells = Arc::new(Self::compute_x_positions(
                 info.content,
                 char_width,
                 char_width * BADGE_CHAR_FACTOR,
             ));
+            if let Some(key) = info.cache_line_idx {
+                let fingerprint = self.segment_fingerprint(info);
+                get_render_cache(&mut self.doc.render_cache).insert_badge_row(
+                    key,
+                    fingerprint,
+                    char_width,
+                    Arc::clone(&cells),
+                );
+            }
+            return RowX::Badges(cells);
         }
         RowX::drawn(self.row_galley(ctx, font_id, info))
+    }
+
+    /// Names the text of the segment `info` in the document's current
+    /// content version.
+    fn segment_fingerprint(&self, info: &LineSegmentInfo<'_>) -> RowFingerprint {
+        RowFingerprint {
+            content_version: self.doc.content_version,
+            char_start: info.segment_char_start,
+            char_end: info.segment_char_end,
+        }
     }
 
     /// Returns the galley the segment `info` is drawn with and its pen
@@ -357,11 +381,7 @@ impl<'a> EditorWidget<'a> {
     ) -> RowEntry {
         let text = info.content.replace('\t', " ");
         let content_hash = hash_str(&text);
-        let fingerprint = RowFingerprint {
-            content_version: self.doc.content_version,
-            char_start: info.segment_char_start,
-            char_end: info.segment_char_end,
-        };
+        let fingerprint = self.segment_fingerprint(info);
         if let Some(key) = info.cache_line_idx {
             let cache = get_render_cache(&mut self.doc.render_cache);
             if let Some(entry) = cache.get(key, content_hash) {
@@ -434,12 +454,13 @@ impl<'a> EditorWidget<'a> {
     /// Returns the geometry of row `wrap_row` of logical line `line` as this
     /// frame draws it (without a wrap map the row is the whole line).
     ///
-    /// A cache entry already checked against the row's text in the current
-    /// content version answers without copying the row. Otherwise the row
-    /// is copied out of the buffer and gets its badge cells when special
-    /// characters make it a badge row, or the galley [`Self::row_galley`]
-    /// draws it with, which the frame's render then reuses. A line past the
-    /// last one is an empty row.
+    /// A cache entry kept for the row's text in the current content version
+    /// answers without copying the row: the galley checked against that
+    /// text, or, while special characters are shown, the badge cells kept
+    /// for it at this frame's cell width. Otherwise the row is copied out of
+    /// the buffer and gets its badge cells when special characters make it a
+    /// badge row, or the galley [`Self::row_galley`] draws it with. A line
+    /// past the last one is an empty row.
     pub(super) fn row_x_at(
         &mut self,
         ctx: &egui::Context,
@@ -453,10 +474,14 @@ impl<'a> EditorWidget<'a> {
                 return self.empty_row(ctx, &layout.font_id);
             };
             let fingerprint = span.fingerprint(self.doc.content_version);
-            if let Some(entry) =
-                get_render_cache(&mut self.doc.render_cache).get_verified(span.key, fingerprint)
-            {
+            let cache = get_render_cache(&mut self.doc.render_cache);
+            if let Some(entry) = cache.get_verified(span.key, fingerprint) {
                 return RowX::drawn(entry);
+            }
+            if self.show_special_chars {
+                if let Some(cells) = cache.get_badge_row(span.key, fingerprint, layout.char_width) {
+                    return RowX::Badges(cells);
+                }
             }
             span.text()
         };

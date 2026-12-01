@@ -2,9 +2,10 @@
 //!
 //! Caches egui `Galley` layouts per row, with their pen positions, so that
 //! unchanged rows skip syntax highlighting and text layout on subsequent
-//! frames; the widest drawn row seen in the current content version; and the
-//! link ranges of the last scanned lines so that an unchanged view skips the
-//! link scan.
+//! frames; the cells of rows drawn on special-character badge cells, so that
+//! looking up such a row's geometry skips copying it; the widest drawn row
+//! seen in the current content version; and the link ranges of the last
+//! scanned lines so that an unchanged view skips the link scan.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,6 +45,17 @@ struct CachedGalley {
     verified: Option<RowFingerprint>,
 }
 
+/// The cells of a row drawn on special-character badge cells.
+struct CachedBadgeRow {
+    /// The row text the cells were computed from.
+    fingerprint: RowFingerprint,
+    /// The character cell width the cells were computed with.
+    cell_width: f32,
+    /// The x where each column starts, relative to the row, and the row's
+    /// end.
+    cells: Arc<Vec<f32>>,
+}
+
 /// A row's galley with the pen positions of its first row.
 #[derive(Clone)]
 pub(crate) struct RowEntry {
@@ -64,6 +76,9 @@ pub(crate) struct RenderCache {
     /// Cached galleys keyed by row: the logical line unwrapped, the visual
     /// line wrapped.
     galleys: HashMap<usize, CachedGalley>,
+    /// Badge cells of rows drawn on special-character badge cells, keyed
+    /// like `galleys`. Only filled while special characters are shown.
+    badge_rows: HashMap<usize, CachedBadgeRow>,
     /// Content version when the cache was last validated.
     last_version: u64,
     /// Font size used when galleys were cached (invalidate on zoom change).
@@ -94,6 +109,7 @@ impl RenderCache {
     pub fn new() -> Self {
         Self {
             galleys: HashMap::new(),
+            badge_rows: HashMap::new(),
             last_version: u64::MAX, // force miss on first use
             last_font_size: 0.0,
             last_line_height: 0.0,
@@ -105,9 +121,11 @@ impl RenderCache {
         }
     }
 
-    /// Removes every cached galley and the widest measured row.
+    /// Removes every cached galley, the kept badge cells and the widest
+    /// measured row.
     fn clear_rows(&mut self) {
         self.galleys.clear();
+        self.badge_rows.clear();
         self.widest_row = None;
     }
 
@@ -115,9 +133,10 @@ impl RenderCache {
     /// syntax language.
     ///
     /// Font size, colour theme, and syntax-language changes all require a
-    /// full clear of the galleys, their checked row texts and the widest
-    /// measured row: every galley embeds font metrics, highlight colours, and
-    /// the per-token colouring produced by the active language definition.
+    /// full clear of the galleys, their checked row texts, the kept badge
+    /// cells and the widest measured row: every galley embeds font metrics,
+    /// highlight colours, and the per-token colouring produced by the active
+    /// language definition, and badge cells follow the font's cell width.
     /// Content version changes do **not** clear the cache: per-line content
     /// hashes in [`get`] already handle correctness by returning `None` when
     /// a line's content has changed.
@@ -163,8 +182,9 @@ impl RenderCache {
     }
 
     /// Records whether special characters are shown, and clears the galleys,
-    /// their checked row texts and the widest measured row when that differs
-    /// from what the cache was filled under, in either direction.
+    /// their checked row texts, the kept badge cells and the widest measured
+    /// row when that differs from what the cache was filled under, in either
+    /// direction.
     pub(super) fn validate_badge_mode(&mut self, show_special_chars: bool) {
         if self.last_special_chars != show_special_chars {
             self.clear_rows();
@@ -204,6 +224,47 @@ impl RenderCache {
             .map(CachedGalley::row_entry)
     }
 
+    /// Keeps `cells`, the badge cells of the row text `fingerprint` names
+    /// computed at `cell_width`, under `line_idx`, replacing whatever was
+    /// kept there.
+    pub(super) fn insert_badge_row(
+        &mut self,
+        line_idx: usize,
+        fingerprint: RowFingerprint,
+        cell_width: f32,
+        cells: Arc<Vec<f32>>,
+    ) {
+        self.badge_rows.insert(
+            line_idx,
+            CachedBadgeRow {
+                fingerprint,
+                cell_width,
+                cells,
+            },
+        );
+    }
+
+    /// Looks up the badge cells kept under `line_idx` for the row text
+    /// `fingerprint` names at `cell_width`.
+    ///
+    /// The cells can hold one more value than the fingerprint's char range
+    /// (an unwrapped row's range leaves out a `'\r'` its text keeps), so they
+    /// are read only through the row geometry's column and x mappings, which
+    /// never index past the last cell.
+    pub(super) fn get_badge_row(
+        &self,
+        line_idx: usize,
+        fingerprint: RowFingerprint,
+        cell_width: f32,
+    ) -> Option<Arc<Vec<f32>>> {
+        self.badge_rows
+            .get(&line_idx)
+            .filter(|row| {
+                row.fingerprint == fingerprint && row.cell_width.to_bits() == cell_width.to_bits()
+            })
+            .map(|row| Arc::clone(&row.cells))
+    }
+
     /// Returns the widest drawn row end kept, whatever content version it
     /// was measured in, or `None` when none is kept.
     pub(super) fn widest_row(&self) -> Option<f32> {
@@ -224,8 +285,8 @@ impl RenderCache {
         previous.map(f32::to_bits) != Some(merged.to_bits())
     }
 
-    /// Removes cached entries whose line index falls outside the visible
-    /// range extended by `margin` lines on each side.
+    /// Removes cached galleys and kept badge cells whose line index falls
+    /// outside the visible range extended by `margin` lines on each side.
     ///
     /// Call once per frame after rendering to bound memory usage when the
     /// cache is no longer cleared on every content-version change.
@@ -233,6 +294,8 @@ impl RenderCache {
         let lo = first_visible.saturating_sub(margin);
         let hi = last_visible.saturating_add(margin);
         self.galleys
+            .retain(|&line_idx, _| line_idx >= lo && line_idx <= hi);
+        self.badge_rows
             .retain(|&line_idx, _| line_idx >= lo && line_idx <= hi);
     }
 
@@ -735,5 +798,94 @@ mod tests {
 
         assert_eq!(after_on, (None, true));
         assert_eq!(after_off, (None, true));
+    }
+
+    // ── badge rows ────────────────────────────────────────────────
+
+    const CELL: f32 = 8.0;
+
+    fn fingerprint(content_version: u64) -> RowFingerprint {
+        RowFingerprint {
+            content_version,
+            char_start: 0,
+            char_end: 2,
+        }
+    }
+
+    fn badge_cells() -> Arc<Vec<f32>> {
+        Arc::new(vec![0.0, CELL, 2.0 * CELL])
+    }
+
+    fn cache_with_badge_row(cells: &Arc<Vec<f32>>) -> RenderCache {
+        let mut cache = RenderCache::new();
+        cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+        cache.validate_badge_mode(true);
+        cache.insert_badge_row(0, fingerprint(1), CELL, Arc::clone(cells));
+        cache
+    }
+
+    #[test]
+    fn badge_row_is_returned_only_for_the_fingerprint_and_cell_width_it_was_kept_for() {
+        let cells = badge_cells();
+        let cache = cache_with_badge_row(&cells);
+
+        let kept = cache.get_badge_row(0, fingerprint(1), CELL);
+        let misses = [
+            cache.get_badge_row(0, fingerprint(2), CELL),
+            cache.get_badge_row(0, fingerprint(1), CELL + 0.5),
+            cache.get_badge_row(1, fingerprint(1), CELL),
+        ];
+
+        assert!(kept.is_some_and(|kept| Arc::ptr_eq(&kept, &cells)));
+        assert!(misses.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn every_clear_trigger_drops_the_badge_rows() {
+        let cells = badge_cells();
+        let triggers: [fn(&mut RenderCache); 5] = [
+            |cache| cache.validate(1, 16.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0)),
+            |cache| cache.validate(1, 14.0, 22.4, SyntaxThemeHash(0), SyntaxNameHash(0)),
+            |cache| cache.validate(1, 14.0, 19.6, SyntaxThemeHash(7), SyntaxNameHash(0)),
+            |cache| cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(7)),
+            |cache| cache.validate_badge_mode(false),
+        ];
+
+        let kept = triggers.map(|trigger| {
+            let mut cache = cache_with_badge_row(&cells);
+            trigger(&mut cache);
+            cache.get_badge_row(0, fingerprint(1), CELL).is_some()
+        });
+
+        assert_eq!(kept, [false; 5]);
+    }
+
+    #[test]
+    fn validate_with_unchanged_settings_keeps_the_badge_rows() {
+        let mut cache = cache_with_badge_row(&badge_cells());
+
+        cache.validate(2, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+        cache.validate_badge_mode(true);
+
+        assert!(cache.get_badge_row(0, fingerprint(1), CELL).is_some());
+    }
+
+    #[test]
+    fn prune_drops_badge_rows_outside_the_range() {
+        let cells = badge_cells();
+        let mut cache = RenderCache::new();
+        cache.insert_badge_row(39, fingerprint(1), CELL, Arc::clone(&cells));
+        cache.insert_badge_row(40, fingerprint(1), CELL, Arc::clone(&cells));
+        cache.insert_badge_row(70, fingerprint(1), CELL, Arc::clone(&cells));
+        cache.insert_badge_row(71, fingerprint(1), CELL, Arc::clone(&cells));
+
+        cache.prune(50, 60, 10);
+
+        let kept = [39, 40, 70, 71].map(|line_idx| {
+            cache
+                .get_badge_row(line_idx, fingerprint(1), CELL)
+                .is_some()
+        });
+        assert_eq!(kept, [false, true, true, false]);
     }
 }

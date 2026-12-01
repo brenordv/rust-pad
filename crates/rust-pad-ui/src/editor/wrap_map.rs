@@ -6,6 +6,8 @@
 
 use rust_pad_core::document::Document;
 
+use super::row_geometry::chars_without_newline;
+
 /// Precomputed word-wrap information for one frame.
 ///
 /// For each logical line, stores the number of visual (wrapped) lines it occupies.
@@ -23,8 +25,13 @@ pub(crate) struct WrapMap {
 
 impl WrapMap {
     /// Builds a wrap map for the given document and available width.
+    ///
+    /// Each logical line takes one row per `chars_per_visual_line` chars, at
+    /// least one, counting its chars the way its rows are drawn: without the
+    /// trailing `'\n'`, with a `'\r'` before it.
     pub fn build(doc: &Document, chars_per_visual_line: usize) -> Self {
-        let total_lines = doc.buffer.len_lines();
+        let rope = doc.buffer.rope();
+        let total_lines = rope.len_lines();
         let mut visual_lines_per_logical = Vec::with_capacity(total_lines);
         let mut visual_offset = Vec::with_capacity(total_lines);
         let mut cumulative = 0usize;
@@ -32,22 +39,7 @@ impl WrapMap {
         let wrap_at = chars_per_visual_line.max(1);
         for line_idx in 0..total_lines {
             visual_offset.push(cumulative);
-            let line_len = doc.buffer.line_len_chars(line_idx).unwrap_or(0);
-            // Exclude trailing newline from wrapping calculation
-            let content_len = if line_len > 0
-                && doc
-                    .buffer
-                    .line(line_idx)
-                    .map(|l| {
-                        let n = l.len_chars();
-                        n > 0 && l.char(n - 1) == '\n'
-                    })
-                    .unwrap_or(false)
-            {
-                line_len.saturating_sub(1)
-            } else {
-                line_len
-            };
+            let content_len = chars_without_newline(rope.line(line_idx));
             let vlines = if content_len == 0 {
                 1
             } else {
@@ -124,6 +116,7 @@ impl WrapMap {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_harness::Harness;
     use super::*;
     use rust_pad_core::document::Document;
 
@@ -201,6 +194,38 @@ mod tests {
         let wm = WrapMap::build(&doc, 10);
         assert_eq!(wm.visual_lines_for(0), 2);
         assert_eq!(wm.total_visual_lines, 2);
+    }
+
+    const BOUNDARY_LENGTHS: [usize; 6] = [9, 10, 11, 19, 20, 21];
+
+    #[test]
+    fn build_counts_rows_at_the_wrap_width_boundary_before_a_newline() {
+        let rows = BOUNDARY_LENGTHS.map(|len| {
+            let wm = WrapMap::build(&doc_from(&format!("{}\nend", "x".repeat(len))), 10);
+            (wm.visual_lines_for(0), wm.logical_to_visual(1))
+        });
+
+        assert_eq!(rows, [(1, 1), (1, 1), (2, 2), (2, 2), (2, 2), (3, 3)]);
+    }
+
+    #[test]
+    fn build_counts_rows_at_the_wrap_width_boundary_on_the_last_line() {
+        let rows = BOUNDARY_LENGTHS
+            .map(|len| WrapMap::build(&doc_from(&"x".repeat(len)), 10).visual_lines_for(0));
+
+        assert_eq!(rows, [1, 1, 2, 2, 2, 3]);
+    }
+
+    #[test]
+    fn build_counts_a_carriage_return_before_the_newline_like_the_drawn_row() {
+        let doc = Document {
+            buffer: "abcdefghij\r\nx".into(),
+            ..Default::default()
+        };
+
+        let wm = WrapMap::build(&doc, 10);
+
+        assert_eq!(wm.visual_lines_for(0), 2);
     }
 
     #[test]
@@ -342,5 +367,50 @@ mod tests {
         let doc = doc_from("abc");
         let wm = WrapMap::build(&doc, 80);
         assert_eq!(wm.visual_lines_for(999), 1); // default
+    }
+
+    // ── Drawn wrapped rows ─────────────────────────────────────────
+
+    const SCREEN_WIDTH: f32 = 300.0;
+    const PX: f32 = 0.5;
+
+    #[test]
+    fn the_last_char_of_a_wrapped_line_one_longer_than_its_row_is_drawn_on_the_next_row() {
+        let row_chars = Harness::with_app_fonts("", SCREEN_WIDTH).chars_per_row();
+        let run = "a".repeat(row_chars);
+        let mut harness = Harness::with_app_fonts(&format!("{run}Z\nnext"), SCREEN_WIDTH);
+        harness.word_wrap = true;
+        harness.special_chars = true;
+        harness.frame(vec![]);
+        let line_height = harness.line_height();
+        let top = harness.editor_rect.min.y;
+        let row_of = |y: f32| ((y - top) / line_height).floor() as usize;
+
+        let texts = harness.texts();
+        let row_of_text = |text: &str| {
+            texts
+                .iter()
+                .find(|shape| shape.galley.job.text == text)
+                .map(|shape| row_of(shape.pos.y))
+        };
+        let z = texts
+            .iter()
+            .find(|shape| shape.galley.job.text == "Z")
+            .map(|shape| {
+                let placed = &shape.galley.rows[0];
+                shape.pos.x + placed.pos.x + placed.glyphs[0].advance_width
+            });
+        harness.set_caret(0, row_chars + 1);
+        let caret = harness.caret_x();
+
+        assert_eq!(
+            [run.as_str(), "Z", "LF", "next"].map(row_of_text),
+            [Some(0), Some(1), Some(1), Some(2)]
+        );
+        assert!(
+            z.zip(caret)
+                .is_some_and(|(z, caret)| (z - caret).abs() < PX),
+            "{z:?} vs {caret:?}"
+        );
     }
 }

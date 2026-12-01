@@ -328,8 +328,9 @@ fn move_cursor_visual(cursor: &mut Cursor, buffer: &TextBuffer, wm: &WrapMap, up
     let desired_visual_col = desired % cpvl;
 
     let (logical_line, wrap_row) = wm.visual_to_logical(target_visual);
-    // line_len_chars already excludes the trailing newline; it matches the
-    // content length WrapMap uses to compute segments.
+    // line_len_chars excludes the trailing newline, as WrapMap's segments do.
+    // It also drops a '\r' before the newline, which WrapMap counts, so the
+    // clamp keeps the caret before that '\r'.
     let content_len = buffer.line_len_chars(logical_line).unwrap_or(0);
     let seg_start = wrap_row * cpvl;
     // Only the last segment of a logical line can be shorter than cpvl; clamp
