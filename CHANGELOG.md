@@ -47,6 +47,11 @@
   another one saves no longer overwrites that save with defaults. On macOS, settings kept on a network share whose
   file system can't do the full flush macOS offers (an SMB share) get a normal flush instead, so saving them there
   still works.
+- **Unsaved tabs, undo history and Help > Problems work from an SMB share on macOS.** With rust-pad's data on an SMB
+  share (a `--portable` copy kept on a network drive, for example), the stores that keep unsaved tabs, undo history,
+  Help > Problems, saved workspaces, and each file's scroll and cursor position couldn't open, because the share
+  refuses the full flush macOS asks for. Unsaved tabs weren't kept across restarts, and Help > Problems recorded
+  nothing. Those stores now get a normal flush on such a share, as the settings file does.
 - **The session autosave keeps running while rust-pad is minimized.** The 30-second session autosave of unsaved tabs,
   settings, cursor positions and undo history paused while the window was minimized, so a change made just before
   minimizing was lost if Windows restarted or rust-pad was killed before the window was restored. It now runs while

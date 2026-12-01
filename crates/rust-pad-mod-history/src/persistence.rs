@@ -127,7 +127,7 @@ impl PersistenceLayer {
         rust_pad_config::set_owner_only_dir_permissions(data_dir);
 
         let db_path = data_dir.join("history.redb");
-        let db = Database::create(&db_path)
+        let db = rust_pad_config::create_database(&db_path)
             .with_context(|| format!("Failed to open history database: {}", db_path.display()))?;
         rust_pad_config::set_owner_only_file_permissions(&db_path);
 

@@ -15,7 +15,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use bincode::Options;
-use redb::Database;
+use redb::{Database, DatabaseError};
 use serde::de::DeserializeOwned;
 
 /// Creates parent directories (if needed), opens (or creates) the redb
@@ -34,11 +34,43 @@ pub(crate) fn open_or_create_db(path: &Path, label: &str) -> Result<Database> {
         }
     }
 
-    let db = Database::create(path)
+    let db = create_database(path)
         .with_context(|| format!("Failed to open {label} database: {}", path.display()))?;
     crate::permissions::set_owner_only_file_permissions(path);
 
     Ok(db)
+}
+
+/// Opens (or creates) the redb database at `path` with
+/// [`Database::create`]: a missing or empty file gets a new database.
+///
+/// # Errors
+///
+/// Returns the error from `Database::create`, including
+/// [`DatabaseError::DatabaseAlreadyOpen`] while another handle holds the
+/// file.
+#[cfg(not(target_os = "macos"))]
+pub fn create_database(path: &Path) -> Result<Database, DatabaseError> {
+    Database::create(path)
+}
+
+/// Opens (or creates) the redb database at `path` as [`Database::create`]
+/// does: a missing or empty file gets a new database.
+///
+/// The database's syncs fall back to a plain `fsync` where the file system
+/// refuses the full flush macOS asks for (an SMB share), so its commits
+/// still work there.
+///
+/// # Errors
+///
+/// Returns an I/O error if the file can't be opened, its handle cloned, or
+/// the file locked at all (the database isn't opened without a lock), and
+/// otherwise the error redb's open returns, including
+/// [`DatabaseError::DatabaseAlreadyOpen`] while another handle holds the
+/// file.
+#[cfg(target_os = "macos")]
+pub fn create_database(path: &Path) -> Result<Database, DatabaseError> {
+    crate::redb_sync_fallback::create_with_sync_fallback(path)
 }
 
 /// Returns `true` when `error` comes from opening a redb database that

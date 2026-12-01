@@ -5,6 +5,8 @@ mod file_sync;
 pub mod paths;
 pub mod permissions;
 pub mod problem_log;
+#[cfg(any(target_os = "macos", test))]
+mod redb_sync_fallback;
 pub mod session;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_storage;
@@ -17,7 +19,7 @@ pub use config::{
     AppConfig, ConfigLoadReport, RecentFilesCleanup, SettingsMovedAsideUnsaved,
     SettingsSaveOutcome, WindowGeometry,
 };
-pub use db_helpers::is_held_elsewhere;
+pub use db_helpers::{create_database, is_held_elsewhere};
 pub use permissions::{set_owner_only_dir_permissions, set_owner_only_file_permissions};
 pub use problem_log::{ProblemEntry, ProblemStore};
 pub use session::{SessionData, SessionStore, SessionTabEntry};
