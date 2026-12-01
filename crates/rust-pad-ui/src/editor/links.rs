@@ -35,9 +35,15 @@ pub(super) struct LinkRangeCache {
 }
 
 impl<'a> EditorWidget<'a> {
+    /// Whether links are live this frame: true while `clickable_links` is on
+    /// and no modal dialog is open.
+    fn links_live(&self) -> bool {
+        self.clickable_links && !self.modal_dialog_open
+    }
+
     /// Fills `link_ranges` with the document char ranges of the links on the
     /// logical lines visible this frame. Leaves it empty when
-    /// `clickable_links` is off.
+    /// `clickable_links` is off or a modal dialog is open.
     ///
     /// The ranges found are kept in the document's `RenderCache` with the
     /// `content_version` and the logical line range they cover, and reused
@@ -50,7 +56,7 @@ impl<'a> EditorWidget<'a> {
         total_visual_lines: usize,
     ) {
         self.link_ranges.clear();
-        if !self.clickable_links {
+        if !self.links_live() {
             return;
         }
         let first_row = self.doc.scroll_y as usize;
@@ -227,7 +233,7 @@ impl<'a> EditorWidget<'a> {
         wrap_map: Option<&WrapMap>,
     ) -> Option<String> {
         let text_area: Rect = layout.text_area;
-        if !self.clickable_links || self.modal_dialog_open || !text_area.contains(pos) {
+        if !self.links_live() || !text_area.contains(pos) {
             return None;
         }
         let visual_line =
@@ -583,6 +589,19 @@ mod tests {
         let underlines = harness.link_underlines();
 
         assert!(underlines.is_empty());
+    }
+
+    #[test]
+    fn links_are_not_underlined_while_a_modal_dialog_is_open() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        harness.modal_dialog_open = true;
+
+        let while_modal = harness.link_underlines();
+        harness.modal_dialog_open = false;
+        let after_modal = harness.link_underlines();
+
+        assert!(while_modal.is_empty(), "{while_modal:?}");
+        assert_eq!(after_modal.len(), 1);
     }
 
     #[test]

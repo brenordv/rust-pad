@@ -118,10 +118,10 @@ pub struct EditorWidget<'a> {
     /// Maximum allowed zoom level (global setting). Used to clamp per-document
     /// zoom when the user zooms via Ctrl+scroll.
     pub max_zoom_level: f32,
-    /// When true, `http://` and `https://` links are underlined, a
-    /// Ctrl+Click (Cmd+Click on macOS) on one sets `activated_link`, a
-    /// right-click on one sets `right_clicked_link`, and holding Ctrl (Cmd)
-    /// over one shows the pointing-hand cursor.
+    /// When true and no modal dialog is open, `http://` and `https://` links
+    /// are underlined, a Ctrl+Click (Cmd+Click on macOS) on one sets
+    /// `activated_link`, a right-click on one sets `right_clicked_link`, and
+    /// holding Ctrl (Cmd) over one shows the pointing-hand cursor.
     pub clickable_links: bool,
     /// The link the user Ctrl+Clicked (Cmd+Clicked on macOS) during the last
     /// `show`, or `None`. The widget reports the link and never opens it.
@@ -130,7 +130,8 @@ pub struct EditorWidget<'a> {
     /// `show`, or `None`. The widget reports the link and never opens it.
     pub right_clicked_link: Option<String>,
     /// Document char ranges `(start, end)` of the links on the visible lines
-    /// this frame. Empty when `clickable_links` is off.
+    /// this frame. Empty when `clickable_links` is off or a modal dialog is
+    /// open.
     pub(super) link_ranges: Vec<(usize, usize)>,
     /// Test-only capture of the vertical scrollbar track computed during the
     /// last `show`. `None` means the editor decided it needs no vertical

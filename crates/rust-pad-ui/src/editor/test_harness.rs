@@ -237,6 +237,7 @@ impl Harness {
                 EditorWidget::new(&mut self.doc, &self.theme, self.highlighter.as_ref());
             editor.show_line_numbers = false;
             editor.show_special_chars = self.special_chars;
+            editor.modal_dialog_open = self.modal_dialog_open;
             editor.word_wrap = self.word_wrap;
             editor.clickable_links = self.clickable_links;
             editor.show(ui);
