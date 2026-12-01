@@ -11,6 +11,7 @@ mod test_harness;
 mod theme;
 mod widget;
 mod wrap_map;
+mod wrap_widths;
 
 pub use painter::SyntaxHighlighter;
 pub use theme::EditorTheme;

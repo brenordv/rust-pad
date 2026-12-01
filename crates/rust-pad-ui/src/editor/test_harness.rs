@@ -280,6 +280,14 @@ impl Harness {
         ((self.editor_rect.width() - SCROLLBAR_WIDTH) / self.char_width()).floor() as usize
     }
 
+    /// The x a full word-wrapped row of cells ends at, line numbers off: the
+    /// text's left edge plus the cells the widget fits in a wrapped row.
+    pub(super) fn wrap_row_end(&self) -> f32 {
+        let cell = self.cell_width();
+        let row_cells = ((self.editor_rect.width() - SCROLLBAR_WIDTH) / cell).floor();
+        self.text_left() + row_cells * cell
+    }
+
     pub(super) fn point(&self, row: usize, col: usize) -> Pos2 {
         Pos2::new(
             self.text_left() + (col as f32 + 0.25) * self.char_width(),

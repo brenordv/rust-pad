@@ -83,12 +83,16 @@
   wider than one character) or a letter with a separate combining accent, the caret, a click, the selection, the
   highlights for the selected word and the matching bracket, the special-character dots, and the link underline and
   Ctrl+Click were placed on a fixed character grid and drifted from the text, by most of a character per emoji. They
-  now follow the drawn characters, and horizontal scrolling reaches the end of such a line. With word wrap on, a
-  wrapped row holding emoji can still run past the right edge.
+  now follow the drawn characters, and horizontal scrolling reaches the end of such a line.
 - **Word wrap no longer hides the last character of a line one character longer than a multiple of the row width.**
   On such a line, followed by another, the last character was not drawn, nor the end-of-line marker that Show Special
   Characters adds, and a click where they belonged landed on the next line. The character now starts a row of its
   own.
+- **Word wrap breaks each row where its text reaches the right edge.** Rows were cut after a fixed number of
+  characters, so a row of emoji, fullwidth letters or other characters drawn wider than one character ran past the
+  right edge, out of sight. With Show Special Characters on, a row holding NBSP, ZWSP, ZWNJ or ZWJ badges did the
+  same. A row now holds as many characters as fit as they are drawn, and the caret, clicks, Up/Down and links follow
+  the new rows. Rows of plain ASCII text break where they did before.
 - **Renaming a file in the workspace sidebar no longer leaves a copy under the old name.** If the file was open
   in a tab, the tab kept pointing at the old name, so the next save (or auto-save) wrote the old file back next
   to the renamed one. Open tabs now follow a sidebar rename, including files inside a renamed folder, and the tab

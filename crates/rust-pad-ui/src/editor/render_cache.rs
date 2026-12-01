@@ -4,8 +4,10 @@
 //! unchanged rows skip syntax highlighting and text layout on subsequent
 //! frames; the cells of rows drawn on special-character badge cells, so that
 //! looking up such a row's geometry skips copying it; the widest drawn row
-//! seen in the current content version; and the link ranges of the last
-//! scanned lines so that an unchanged view skips the link scan.
+//! seen in the current content version; the link ranges of the last
+//! scanned lines so that an unchanged view skips the link scan; and the
+//! word-wrap map with the char widths it was measured from, so that an
+//! unchanged text and row width skip the wrap.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,6 +16,8 @@ use egui::Galley;
 
 use super::links::LinkRangeCache;
 use super::row_geometry::{pen_positions, RowFingerprint};
+use super::wrap_map::WrapMap;
+use super::wrap_widths::{GlyphCells, WrapKey};
 
 /// Hash of the active syntect colour theme (e.g. `"base16-eighties.dark"`).
 ///
@@ -103,6 +107,11 @@ pub(crate) struct RenderCache {
     /// links on, or `None` before the first scan. Font, theme and grammar
     /// changes leave it alone, since link ranges depend only on the text.
     pub(super) link_ranges: Option<LinkRangeCache>,
+    /// The word-wrap map last built and what it was built for, or `None`
+    /// before the first one. Its key holds everything its rows depend on.
+    wrap_map: Option<(WrapKey, Arc<WrapMap>)>,
+    /// The width each non-ASCII char draws in the editor font, in cells.
+    pub(super) glyph_cells: GlyphCells,
 }
 
 impl RenderCache {
@@ -118,7 +127,29 @@ impl RenderCache {
             last_special_chars: false,
             widest_row: None,
             link_ranges: None,
+            wrap_map: None,
+            glyph_cells: GlyphCells::new(),
         }
+    }
+
+    /// Returns the wrap map kept for `key`, or `None` when none is kept or
+    /// the kept one was built for another key.
+    pub(super) fn kept_wrap_map(&self, key: WrapKey) -> Option<Arc<WrapMap>> {
+        self.wrap_map
+            .as_ref()
+            .filter(|(kept, _)| *kept == key)
+            .map(|(_, wrap_map)| Arc::clone(wrap_map))
+    }
+
+    /// Keeps `wrap_map` as the map built for `key`, replacing the one kept.
+    pub(super) fn keep_wrap_map(&mut self, key: WrapKey, wrap_map: Arc<WrapMap>) {
+        self.wrap_map = Some((key, wrap_map));
+    }
+
+    /// The kept wrap map, whatever key it was built for.
+    #[cfg(test)]
+    pub(super) fn wrap_map(&self) -> Option<&Arc<WrapMap>> {
+        self.wrap_map.as_ref().map(|(_, wrap_map)| wrap_map)
     }
 
     /// Removes every cached galley, the kept badge cells and the widest

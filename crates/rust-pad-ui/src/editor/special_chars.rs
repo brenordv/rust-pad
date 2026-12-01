@@ -96,9 +96,13 @@ impl<'a> EditorWidget<'a> {
 
     /// Returns `true` if the line contains characters that render as multi-cell badges.
     pub(crate) fn line_has_badges(line_content: &str) -> bool {
-        line_content
-            .chars()
-            .any(|ch| matches!(ch, '\u{00A0}' | '\u{200B}' | '\u{200C}' | '\u{200D}'))
+        line_content.chars().any(Self::is_badge_char)
+    }
+
+    /// Returns `true` for a character drawn as a labeled badge while
+    /// special characters are shown: NBSP, ZWSP, ZWNJ or ZWJ.
+    pub(crate) fn is_badge_char(ch: char) -> bool {
+        matches!(ch, '\u{00A0}' | '\u{200B}' | '\u{200C}' | '\u{200D}')
     }
 
     /// Looks up the x offset for a column from precomputed positions; past

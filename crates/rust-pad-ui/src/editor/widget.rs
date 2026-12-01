@@ -212,7 +212,7 @@ impl<'a> EditorWidget<'a> {
         self.doc.scroll_origin = rust_pad_core::document::ScrollOrigin::None;
 
         let mut wrap_map = self.build_initial_wrap_map(rect, ui);
-        let layout = self.compute_layout(ui, rect, wrap_map.as_ref());
+        let layout = self.compute_layout(ui, rect, wrap_map.as_deref());
 
         self.paint_background(&painter, rect, &layout);
         self.handle_scroll_input(ui, &response, &layout);
@@ -233,14 +233,14 @@ impl<'a> EditorWidget<'a> {
             ui,
             &response,
             &layout,
-            wrap_map.as_ref(),
+            wrap_map.as_deref(),
             pointer_on_scrollbar,
         );
-        self.handle_focus_and_keyboard(ui, &response, wrap_map.as_ref());
-        self.follow_cursor(ui.ctx(), cursor_pos_before, &layout, wrap_map.as_ref());
+        self.handle_focus_and_keyboard(ui, &response, wrap_map.as_deref());
+        self.follow_cursor(ui.ctx(), cursor_pos_before, &layout, wrap_map.as_deref());
 
         if self.word_wrap && self.doc.content_version != version_before_input {
-            wrap_map = self.rebuild_wrap_map(rect, &layout);
+            wrap_map = self.rebuild_wrap_map(ui.ctx(), rect, &layout);
         }
         let total_lines = self.doc.buffer.len_lines();
         let total_visual_lines = wrap_map
@@ -252,7 +252,7 @@ impl<'a> EditorWidget<'a> {
             &painter,
             &response,
             &layout,
-            wrap_map.as_ref(),
+            wrap_map.as_deref(),
             total_lines,
             total_visual_lines,
         );
@@ -285,7 +285,7 @@ impl<'a> EditorWidget<'a> {
         response
     }
 
-    fn build_initial_wrap_map(&self, rect: Rect, ui: &Ui) -> Option<WrapMap> {
+    fn build_initial_wrap_map(&mut self, rect: Rect, ui: &Ui) -> Option<Arc<WrapMap>> {
         if !self.word_wrap {
             return None;
         }
@@ -298,15 +298,20 @@ impl<'a> EditorWidget<'a> {
         // eliminates chars_per_line oscillation that causes flickering.
         let exact_text_width = rect.width() - gutter_width - SCROLLBAR_WIDTH;
         let chars_per_line = (exact_text_width / char_width).floor().max(1.0) as usize;
-        Some(WrapMap::build(self.doc, chars_per_line))
+        Some(self.wrap_map_for(ui.ctx(), chars_per_line))
     }
 
-    fn rebuild_wrap_map(&self, rect: Rect, layout: &FrameLayout) -> Option<WrapMap> {
+    fn rebuild_wrap_map(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        layout: &FrameLayout,
+    ) -> Option<Arc<WrapMap>> {
         // Always use SCROLLBAR_WIDTH (not layout.vscroll_width) to match
         // build_initial_wrap_map and prevent oscillation between frames.
         let exact_text_width = rect.width() - layout.gutter_width - SCROLLBAR_WIDTH;
         let chars_per_line = (exact_text_width / layout.char_width).floor().max(1.0) as usize;
-        Some(WrapMap::build(self.doc, chars_per_line))
+        Some(self.wrap_map_for(ctx, chars_per_line))
     }
 
     fn compute_layout(&mut self, ui: &Ui, rect: Rect, wrap_map: Option<&WrapMap>) -> FrameLayout {
@@ -1601,7 +1606,7 @@ impl<'a> EditorWidget<'a> {
             let relative_x = screen_pos.x - text_area.min.x;
 
             let line_chars = self.line_char_count(logical_line);
-            let cs = wrap_row * wm.chars_per_visual_line;
+            let cs = wm.row_start(logical_line, wrap_row);
             if cs >= line_chars {
                 return Position::new(logical_line, line_chars);
             }
@@ -2004,7 +2009,7 @@ mod tests {
             scroll_x: 50.0,
             ..Default::default()
         };
-        let wm = WrapMap::build(&doc, 5);
+        let wm = WrapMap::build(&doc.buffer, 5, false, |_| 1.0);
         with_frame_layout(&mut doc, 20.0, 10.0, Some(&wm), |widget, ctx, layout| {
             widget.ensure_cursor_visible(ctx, layout, Some(&wm));
             assert!((widget.doc.scroll_x - 0.0).abs() < f32::EPSILON);
@@ -2280,7 +2285,7 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let wm = WrapMap::build(&doc, 40);
+        let wm = WrapMap::build(&doc.buffer, 40, false, |_| 1.0);
         with_frame_layout(&mut doc, 45.0, 10.0, Some(&wm), |widget, ctx, layout| {
             let pos =
                 widget.screen_to_position(ctx, text_point(layout, 1.0, 0.25), layout, Some(&wm));
@@ -2298,7 +2303,7 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let wm = WrapMap::build(&doc, 10);
+        let wm = WrapMap::build(&doc.buffer, 10, false, |_| 1.0);
         // Click way below; should not panic.
         with_frame_layout(&mut doc, 45.0, 10.0, Some(&wm), |widget, ctx, layout| {
             let pos =
@@ -2314,7 +2319,7 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let wm = WrapMap::build(&doc, 40);
+        let wm = WrapMap::build(&doc.buffer, 40, false, |_| 1.0);
         // Click on the empty middle line (visual line 1).
         with_frame_layout(&mut doc, 45.0, 10.0, Some(&wm), |widget, ctx, layout| {
             let pos =
@@ -2331,7 +2336,7 @@ mod tests {
             scroll_y: 0.0,
             ..Default::default()
         };
-        let wm = WrapMap::build(&doc, 10);
+        let wm = WrapMap::build(&doc.buffer, 10, false, |_| 1.0);
         // Click on second visual row (wrap_row=1), col 3.
         with_frame_layout(&mut doc, 45.0, 10.0, Some(&wm), |widget, ctx, layout| {
             let pos =

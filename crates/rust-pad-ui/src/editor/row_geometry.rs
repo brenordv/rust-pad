@@ -202,10 +202,8 @@ fn row_span<'b>(
         });
     };
     let total = chars_without_newline(slice);
-    let col_start = wrap_row.saturating_mul(wm.chars_per_visual_line).min(total);
-    let col_end = col_start
-        .saturating_add(wm.chars_per_visual_line)
-        .min(total);
+    let col_start = wm.row_start(line, wrap_row).min(total);
+    let col_end = wm.row_start(line, wrap_row + 1).min(total);
     Some(RowSpan {
         slice,
         key: wm.logical_to_visual(line) + wrap_row,

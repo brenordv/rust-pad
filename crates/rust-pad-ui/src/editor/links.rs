@@ -221,10 +221,10 @@ impl<'a> EditorWidget<'a> {
     /// column under `pos` comes from [`Self::screen_to_position`], on the
     /// row geometry the row is drawn with.
     ///
-    /// On a full wrapped row the caret column at the row's end is also the
-    /// next row's first char, so a click there returns the link that holds
-    /// the row's last char: neither a link that starts on the next row nor
-    /// one that ends just before that char opens from there.
+    /// On a wrapped row that isn't its line's last, the caret column at the
+    /// row's end is also the next row's first char, so a click there returns
+    /// the link that holds the row's last char: neither a link that starts on
+    /// the next row nor one that ends just before that char opens from there.
     fn link_under_pointer(
         &mut self,
         ctx: &egui::Context,
@@ -249,18 +249,16 @@ impl<'a> EditorWidget<'a> {
             Err(_) => return None,
         };
         if let Some(wm) = wrap_map {
-            let (_, wrap_row) = wm.visual_to_logical(visual_line);
-            let row_start = wrap_row * wm.chars_per_visual_line;
-            let row_len = line
-                .chars()
-                .count()
-                .saturating_sub(row_start)
-                .min(wm.chars_per_visual_line);
+            let (row_line, wrap_row) = wm.visual_to_logical(visual_line);
+            let line_len = line.chars().count();
+            let row_start = wm.row_start(row_line, wrap_row).min(line_len);
+            let row_end = wm.row_start(row_line, wrap_row + 1).min(line_len);
+            let row_len = row_end - row_start;
             let row_col = click.col.saturating_sub(row_start);
             if row_col > row_len {
                 return None;
             }
-            if row_len == wm.chars_per_visual_line && row_col == row_len {
+            if row_col == row_len && row_end < line_len {
                 let row_last_char = click.col.saturating_sub(1);
                 return find_links(&line)
                     .into_iter()
@@ -517,21 +515,53 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_click_on_the_right_half_of_the_last_char_of_a_link_ending_a_full_last_row_reports_it() {
+        let row_chars = Harness::new("", true, true, 300.0).chars_per_row();
+        let text = format!("{}{URL}", "a".repeat(2 * row_chars - URL.len()));
+        let mut harness = Harness::new(&text, true, true, 300.0);
+        let pos = Pos2::new(
+            harness.text_left() + (row_chars as f32 - 0.25) * harness.char_width(),
+            harness.point(1, 0).y,
+        );
+
+        let link = harness.click(pos, command_modifiers());
+
+        assert_eq!(text.chars().count(), 2 * row_chars);
+        assert_eq!(link.as_deref(), Some(URL));
+    }
+
+    #[test]
+    fn ctrl_click_in_the_right_margin_of_a_full_row_inside_a_wrapped_link_finds_nothing() {
+        let long_url = "https://example.com/a/very/long/path/that/wraps/over/rows";
+        let mut harness = Harness::new(long_url, true, true, 300.0);
+        let pos = Pos2::new(harness.editor_rect.max.x - 1.0, harness.point(0, 0).y);
+        let margin_col = ((pos.x - harness.text_left()) / harness.char_width()).round() as usize;
+
+        let link = harness.click(pos, command_modifiers());
+
+        assert!(long_url.len() > harness.chars_per_row());
+        assert!(margin_col > harness.chars_per_row());
+        assert_eq!(link, None);
+    }
+
+    #[test]
     fn ctrl_click_past_the_end_of_a_full_row_with_a_badge_ignores_a_link_on_the_next_row() {
         const ROW_CHARS: usize = 30;
         let cw = Harness::new("", true, true, 300.0).char_width();
         let screen_width = SCROLLBAR_WIDTH + (ROW_CHARS as f32 + 0.9) * cw;
-        let row = format!("\u{200D}{}", "a".repeat(ROW_CHARS - 1));
+        let row = format!("\u{200D}{}", "a".repeat(ROW_CHARS - 3));
+        let row_len = row.chars().count();
         let text = format!("{row}{URL}");
         let mut harness = Harness::new(&text, true, true, screen_width);
         harness.special_chars = true;
         harness.frame(vec![]);
         assert_eq!(harness.chars_per_row(), ROW_CHARS);
         let positions = EditorWidget::compute_x_positions(&row, cw, cw * BADGE_CHAR_FACTOR);
-        let relative_x = positions[ROW_CHARS - 1] + 0.75 * cw;
+        assert!(positions[row_len] + cw > ROW_CHARS as f32 * cw);
+        let relative_x = positions[row_len - 1] + 0.75 * cw;
         let pos = Pos2::new(harness.text_left() + relative_x, harness.point(0, 0).y);
         assert!(pos.x < harness.editor_rect.max.x);
-        assert_eq!(EditorWidget::x_to_col(&positions, relative_x), ROW_CHARS);
+        assert_eq!(EditorWidget::x_to_col(&positions, relative_x), row_len);
 
         let link = harness.click(pos, command_modifiers());
 

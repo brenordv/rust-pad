@@ -268,17 +268,17 @@ fn wrapped_emoji_row_places_the_caret_and_clicks_by_its_drawn_glyphs() {
     let mut harness = Harness::with_app_fonts(&text, 300.0).highlighted();
     harness.word_wrap = true;
     harness.frame(vec![]);
-    let row_chars = harness.chars_per_row();
     let first = harness.drawn_row(0);
     let second = harness.drawn_row(1);
+    let second_start = first.adv.len();
     assert!(first.adv[2] > 1.5 * harness.cell_width());
-    assert!(text.chars().count() > row_chars);
+    assert!(text.chars().count() > second_start);
 
     let on_first = left_quarter(&first, 5, row_y(&harness, 0));
     let on_second = left_quarter(&second, 3, row_y(&harness, 1));
 
     let caret_on_first = caret_drawn_at(&mut harness, 0, 5);
-    let caret_on_second = caret_drawn_at(&mut harness, 0, row_chars + 3);
+    let caret_on_second = caret_drawn_at(&mut harness, 0, second_start + 3);
     let click_on_first = click_caret(&mut harness, on_first);
     let click_on_second = click_caret(&mut harness, on_second);
 
@@ -291,7 +291,7 @@ fn wrapped_emoji_row_places_the_caret_and_clicks_by_its_drawn_glyphs() {
         "{caret_on_second:?}"
     );
     assert_eq!(click_on_first, Position::new(0, 5));
-    assert_eq!(click_on_second, Position::new(0, row_chars + 3));
+    assert_eq!(click_on_second, Position::new(0, second_start + 3));
 }
 
 #[test]
@@ -458,6 +458,7 @@ fn a_wrapped_row_after_a_resize_maps_by_its_new_segment() {
     wide.word_wrap = true;
     wide.frame(vec![]);
     let wide_row_chars = wide.chars_per_row();
+    let wide_second_start = wide.drawn_row(0).adv.len();
     let wide_second = wide.drawn_row(1);
     let mut harness = Harness::with_app_fonts(&text, 300.0).highlighted();
     harness.word_wrap = true;
@@ -474,7 +475,7 @@ fn a_wrapped_row_after_a_resize_maps_by_its_new_segment() {
 
     assert_eq!(
         harness.doc.cursor.position,
-        Position::new(0, wide_row_chars + 2)
+        Position::new(0, wide_second_start + 2)
     );
 }
 
