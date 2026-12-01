@@ -53,10 +53,15 @@
   so after typing in the document, or switching tabs, they could overwrite the wrong text. They search again first.
   Replace replaces the selected match, or the first match after the caret, scrolls to it, and the next Replace
   continues after the text it inserted instead of going back to the first match. An invalid regex now reports its
-  error instead of replacing the previous search's matches.
+  error instead of replacing the previous search's matches, and Replace All across all tabs shows that error instead
+  of "Replaced 0 occurrences".
 - **Replace and Replace All can be undone.** Each Replace, and each tab's part of a Replace All, is one Ctrl+Z step
   that brings back the text from before it. Before, Replace recorded no undo step, so Ctrl+Z after one changed text
   at positions the Replace had moved.
+- **Replace and Replace All leave one cursor.** With more than one cursor, the extra cursors stayed at their old line
+  and column after a Replace or Replace All, so they could end up inside other text or past the end of a shortened
+  line, and typing went there. A Replace or Replace All now keeps only the main cursor. When it changed the text,
+  Ctrl+Z brings back the text and the cursors.
 - **Shift+Tab with no selection can be undone.** Removing the indent from the caret's line is now one Ctrl+Z step
   and counts as an edit. Before, it recorded no undo step, so a later Ctrl+Z could change the wrong text, and a
   Replace right after it could use match positions from before the indent was removed.

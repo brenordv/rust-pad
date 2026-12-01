@@ -85,9 +85,11 @@ fn selection_start_char(doc: &Document) -> usize {
 /// Replaces every match `engine` holds in `doc` as one undo step and returns
 /// how many it replaced. Before the step is recorded, the primary caret is
 /// clamped to the new text and its selection is cleared, so the primary
-/// cursor's recorded position is never past the end of a shortened line.
-/// Secondary cursors keep their positions. Records nothing when there is no
-/// match, or when the text comes out unchanged.
+/// cursor's recorded position is never past the end of a shortened line, and
+/// the secondary cursors are removed, since the replacements moved the text
+/// they pointed at. Records nothing when there is no match, or when the text
+/// comes out unchanged; otherwise undoing the step brings the secondary
+/// cursors back.
 fn replace_all_as_one_step(
     doc: &mut Document,
     engine: &mut SearchEngine,
@@ -103,6 +105,7 @@ fn replace_all_as_one_step(
         .context("failed to replace the matches")?;
     doc.cursor.move_to(doc.cursor.position, &doc.buffer);
     doc.cursor.clear_selection();
+    doc.clear_secondary_cursors();
     doc.record_undo_from_snapshot(snapshot);
     Ok(count)
 }
@@ -660,7 +663,12 @@ impl App {
 
                 for doc in &mut self.tabs.documents {
                     let mut engine = SearchEngine::new();
-                    let _ = engine.find_all(&doc.buffer, &options);
+                    // The search fails only on the pattern, never on the text,
+                    // so the first tab reports it before any tab is changed.
+                    if let Err(e) = engine.find_all(&doc.buffer, &options) {
+                        self.find_replace.status = format!("Error: {e}");
+                        return;
+                    }
                     match replace_all_as_one_step(doc, &mut engine, &replacement, &options) {
                         Ok(count) => total_replaced += count,
                         Err(e) => {
@@ -689,8 +697,10 @@ impl App {
 
     /// Replaces one match in the active tab's current text: the selected
     /// match, or the first one after the caret (wrapping to the first match).
-    /// Leaves the caret after the inserted text and brings it into view, with
-    /// the engine's current match set to the one the next Replace takes.
+    /// Leaves only the caret, after the inserted text, and brings it into
+    /// view, with the engine's current match set to the one the next Replace
+    /// takes. When the replacement changed the text, undoing it brings back
+    /// any secondary cursors.
     fn handle_replace_current(&mut self) {
         let doc = self.tabs.active_doc_mut();
         let replacement = self.find_replace.replace_text.clone();
@@ -718,6 +728,7 @@ impl App {
                 doc.cursor.clear_selection();
                 doc.cursor
                     .move_to(char_to_pos(&doc.buffer, caret), &doc.buffer);
+                doc.clear_secondary_cursors();
                 // The undo step sets the flag only when the text changed, and
                 // the caret moved either way.
                 doc.scroll_to_cursor = true;
@@ -777,7 +788,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_pad_core::cursor::Position;
+    use rust_pad_core::cursor::{Cursor, Position};
     use rust_pad_core::document::Document;
     use rust_pad_core::search::SearchMatch;
 
@@ -1364,6 +1375,154 @@ mod tests {
         assert_eq!(doc.cursor.position, Position::new(0, 0));
         let secondaries: Vec<Position> = doc.secondary_cursors.iter().map(|c| c.position).collect();
         assert_eq!(secondaries, vec![Position::new(0, 4)]);
+    }
+
+    fn place_cursors(doc: &mut Document, primary: Position, secondary: Position) {
+        doc.cursor.clear_selection();
+        doc.cursor.move_to(primary, &doc.buffer);
+        let mut cursor = Cursor::new();
+        cursor.move_to(secondary, &doc.buffer);
+        doc.add_secondary_cursor(cursor);
+    }
+
+    fn secondary_positions(app: &App, tab: usize) -> Vec<Position> {
+        app.tabs.documents[tab]
+            .secondary_cursors
+            .iter()
+            .map(|c| c.position)
+            .collect()
+    }
+
+    fn content_versions(app: &App) -> Vec<u64> {
+        app.tabs
+            .documents
+            .iter()
+            .map(|d| d.content_version)
+            .collect()
+    }
+
+    fn app_with_a_secondary_before_the_second_foo() -> App {
+        let mut app = replace_app("foo bar foo", "foo", "X");
+        place_cursors(
+            app.tabs.active_doc_mut(),
+            Position::new(0, 0),
+            Position::new(0, 8),
+        );
+        app.handle_search_action(FindReplaceAction::Search);
+        app
+    }
+
+    #[test]
+    fn replace_all_across_tabs_with_an_invalid_regex_reports_the_error() {
+        let mut app = two_tab_app("foo bar", "foo", "foo", "X");
+        app.find_replace.scope = SearchScope::AllTabs;
+        app.find_replace.options.use_regex = true;
+        set_query(&mut app, "[invalid(");
+        let versions_before = content_versions(&app);
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_eq!(app.find_replace.status, "Error: invalid search pattern");
+        assert_eq!(text_of(&app, 0), "foo bar");
+        assert_eq!(text_of(&app, 1), "foo");
+        assert_eq!(content_versions(&app), versions_before);
+    }
+
+    #[test]
+    fn replace_with_a_secondary_cursor_leaves_only_the_primary_caret() {
+        let mut app = app_with_a_secondary_before_the_second_foo();
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert_eq!(text_of(&app, 0), "X bar foo");
+        assert_eq!(app.tabs.active_doc().cursor.position, Position::new(0, 1));
+        assert!(secondary_positions(&app, 0).is_empty());
+    }
+
+    #[test]
+    fn replace_with_no_match_keeps_the_secondary_cursor() {
+        let mut app = replace_app("foo bar foo", "zzz", "X");
+        place_cursors(
+            app.tabs.active_doc_mut(),
+            Position::new(0, 0),
+            Position::new(0, 8),
+        );
+
+        app.handle_search_action(FindReplaceAction::Replace);
+
+        assert_eq!(app.find_replace.status, "No match to replace");
+        assert_eq!(secondary_positions(&app, 0), vec![Position::new(0, 8)]);
+    }
+
+    #[test]
+    fn replace_all_with_a_secondary_cursor_leaves_only_the_primary_caret() {
+        let mut app = app_with_a_secondary_before_the_second_foo();
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_eq!(text_of(&app, 0), "X bar X");
+        assert!(secondary_positions(&app, 0).is_empty());
+    }
+
+    #[test]
+    fn replace_all_across_tabs_clears_secondary_cursors_only_in_changed_tabs() {
+        let mut app = two_tab_app("foo foo", "bar", "foo", "X");
+        place_cursors(
+            &mut app.tabs.documents[0],
+            Position::new(0, 0),
+            Position::new(0, 4),
+        );
+        place_cursors(
+            &mut app.tabs.documents[1],
+            Position::new(0, 0),
+            Position::new(0, 2),
+        );
+        app.find_replace.scope = SearchScope::AllTabs;
+
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+
+        assert_eq!(text_of(&app, 0), "X X");
+        assert!(secondary_positions(&app, 0).is_empty());
+        assert_eq!(text_of(&app, 1), "bar");
+        assert_eq!(secondary_positions(&app, 1), vec![Position::new(0, 2)]);
+    }
+
+    #[test]
+    fn undo_after_replace_with_a_secondary_cursor_restores_every_cursor() {
+        let mut app = app_with_a_secondary_before_the_second_foo();
+
+        app.handle_search_action(FindReplaceAction::Replace);
+        app.tabs.active_doc_mut().undo();
+
+        assert_eq!(text_of(&app, 0), "foo bar foo");
+        assert_eq!(app.tabs.active_doc().cursor.position, Position::new(0, 0));
+        assert_eq!(secondary_positions(&app, 0), vec![Position::new(0, 8)]);
+    }
+
+    #[test]
+    fn redo_after_undoing_a_replace_with_a_secondary_cursor_leaves_only_the_primary_caret() {
+        let mut app = app_with_a_secondary_before_the_second_foo();
+        app.handle_search_action(FindReplaceAction::Replace);
+        app.tabs.active_doc_mut().undo();
+
+        app.tabs.active_doc_mut().redo();
+
+        assert_eq!(text_of(&app, 0), "X bar foo");
+        assert_eq!(app.tabs.active_doc().cursor.position, Position::new(0, 1));
+        assert!(secondary_positions(&app, 0).is_empty());
+    }
+
+    #[test]
+    fn redo_after_undoing_a_replace_all_with_a_secondary_cursor_leaves_only_the_primary_caret() {
+        let mut app = app_with_a_secondary_before_the_second_foo();
+        app.handle_search_action(FindReplaceAction::ReplaceAll);
+        app.tabs.active_doc_mut().undo();
+
+        app.tabs.active_doc_mut().redo();
+
+        assert_eq!(text_of(&app, 0), "X bar X");
+        assert_eq!(app.tabs.active_doc().cursor.position, Position::new(0, 0));
+        assert!(secondary_positions(&app, 0).is_empty());
     }
 
     #[test]
