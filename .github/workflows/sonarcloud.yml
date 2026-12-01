@@ -52,7 +52,9 @@ jobs:
           CARGO_TERM_COLOR: always
 
       - name: Run clippy for SonarCloud
-        run: cargo clippy --workspace --all-targets --message-format=json > clippy-report.json 2>&1 || true
+        # Only stdout goes to the report, so it holds nothing but cargo's JSON
+        # messages; rustup and cargo status lines on stderr stay in the job log.
+        run: cargo clippy --workspace --all-targets --message-format=json > clippy-report.json || true
 
       - name: Install cargo-tarpaulin
         run: cargo install cargo-tarpaulin
