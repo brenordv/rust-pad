@@ -50,6 +50,7 @@ pub(super) struct Harness {
     pub(super) line_numbers: bool,
     pub(super) special_chars: bool,
     pub(super) modal_dialog_open: bool,
+    pub(super) underline_links_under_modal: bool,
     pub(super) auto_focus: bool,
     /// When set, each frame also draws a dialog stand-in: an area of its own
     /// over this screen rectangle, filled by one clickable, focusable field.
@@ -116,6 +117,7 @@ impl Harness {
             line_numbers: false,
             special_chars: false,
             modal_dialog_open: false,
+            underline_links_under_modal: false,
             auto_focus: true,
             dialog: None,
             window: None,
@@ -172,6 +174,7 @@ impl Harness {
             editor.show_line_numbers = self.line_numbers;
             editor.show_special_chars = self.special_chars;
             editor.modal_dialog_open = self.modal_dialog_open;
+            editor.underline_links_under_modal = self.underline_links_under_modal;
             editor.word_wrap = self.word_wrap;
             editor.clickable_links = self.clickable_links;
             editor.auto_focus = self.auto_focus;
@@ -238,6 +241,7 @@ impl Harness {
             editor.show_line_numbers = false;
             editor.show_special_chars = self.special_chars;
             editor.modal_dialog_open = self.modal_dialog_open;
+            editor.underline_links_under_modal = self.underline_links_under_modal;
             editor.word_wrap = self.word_wrap;
             editor.clickable_links = self.clickable_links;
             editor.show(ui);

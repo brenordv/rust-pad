@@ -8,8 +8,10 @@
   system's default app for it. It is off by default. A plain click, or a Ctrl+Click that isn't on a link, still
   places the caret. A link that isn't a valid web address, a link whose text also names a file or folder on this
   computer, and a link the system can't open are reported in Help → Problems instead of being opened. While
-  Settings, Go to Line, Help → Problems, About, a prompt such as Unsaved Changes, or a name field in the workspace
-  sidebar is open, links aren't underlined, and a Ctrl+Click on one only places the caret.
+  Go to Line, Help → Problems, About, a prompt such as Unsaved Changes, or a name field in the workspace sidebar is
+  open, links aren't underlined, and a Ctrl+Click on one only places the caret. While Settings is open, links stay
+  underlined, so turning Clickable links on or off there shows the change right away, but a Ctrl+Click on one only
+  places the caret.
 - **Open Link and Copy Link in the editor's right-click menu.** While Clickable links is on, a right-click on a
   link adds both entries at the top of the menu. Open Link refuses the same links Ctrl+Click refuses, Copy Link
   copies the link exactly as the document has it, and a copy that fails is reported in Help → Problems.

@@ -94,7 +94,7 @@ mod tests {
     use std::cell::RefCell;
     use std::io;
 
-    use egui::{CursorIcon, Event, Modifiers, PointerButton, Pos2, Rect, Shape};
+    use egui::{Color32, CursorIcon, Event, Modifiers, PointerButton, Pos2, Rect, Shape};
 
     use super::*;
     use crate::dialogs::{FindReplaceAction, SearchScope};
@@ -251,6 +251,10 @@ mod tests {
         app.render_split_panes(ui, false, false);
     }
 
+    fn split_panes_under_modal(app: &mut App, ui: &mut egui::Ui) {
+        app.render_split_panes(ui, false, true);
+    }
+
     /// An editor over the active document with clickable links on, no line
     /// numbers and the default editor theme.
     fn editor_with_links(app: &mut App, ui: &mut egui::Ui) {
@@ -261,11 +265,15 @@ mod tests {
         editor.show(ui);
     }
 
-    /// The link underlines one `editor_with_links` frame draws.
-    fn editor_link_underlines(app: &mut App, frames: &mut Frames) -> Vec<[Pos2; 2]> {
-        let link_color = EditorTheme::default().link_color;
+    /// The line segments one `render` frame draws in `link_color`.
+    fn link_underlines(
+        app: &mut App,
+        frames: &mut Frames,
+        render: fn(&mut App, &mut egui::Ui),
+        link_color: Color32,
+    ) -> Vec<[Pos2; 2]> {
         frames
-            .run_output(app, vec![], editor_with_links)
+            .run_output(app, vec![], render)
             .shapes
             .into_iter()
             .filter_map(|clipped| match clipped.shape {
@@ -273,6 +281,16 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The link underlines one `editor_with_links` frame draws.
+    fn editor_link_underlines(app: &mut App, frames: &mut Frames) -> Vec<[Pos2; 2]> {
+        link_underlines(
+            app,
+            frames,
+            editor_with_links,
+            EditorTheme::default().link_color,
+        )
     }
 
     fn on_first_line(editor_rect: Rect) -> Pos2 {
@@ -525,6 +543,71 @@ mod tests {
         assert_eq!(open_under_the_modal, None);
         assert!(cut_under_the_modal.is_some());
         assert!(open_after_the_modal.is_some());
+    }
+
+    #[test]
+    fn single_pane_underlines_links_behind_settings_only() {
+        let mut app = link_menu_test_app(URL);
+        let link_color = app.theme_ctrl.theme.link_color;
+        let mut frames = Frames::new();
+        frames.run(&mut app, vec![], single_pane_under_modal);
+
+        let under_another_modal =
+            link_underlines(&mut app, &mut frames, single_pane_under_modal, link_color);
+        app.settings_open = true;
+        let behind_settings =
+            link_underlines(&mut app, &mut frames, single_pane_under_modal, link_color);
+        app.clickable_links = false;
+        let unticked_behind_settings =
+            link_underlines(&mut app, &mut frames, single_pane_under_modal, link_color);
+
+        assert!(under_another_modal.is_empty(), "{under_another_modal:?}");
+        assert_eq!(behind_settings.len(), 1);
+        assert!(
+            unticked_behind_settings.is_empty(),
+            "{unticked_behind_settings:?}"
+        );
+    }
+
+    #[test]
+    fn split_panes_underline_links_behind_settings_only() {
+        let mut app = link_menu_test_app(URL);
+        app.tabs.new_tab();
+        app.tabs.switch_to(1);
+        app.toggle_split_vertical();
+        assert!(app.is_split());
+        let link_color = app.theme_ctrl.theme.link_color;
+        let mut frames = Frames::new();
+        frames.run(&mut app, vec![], split_panes_under_modal);
+
+        let under_another_modal =
+            link_underlines(&mut app, &mut frames, split_panes_under_modal, link_color);
+        app.settings_open = true;
+        let behind_settings =
+            link_underlines(&mut app, &mut frames, split_panes_under_modal, link_color);
+
+        assert!(under_another_modal.is_empty(), "{under_another_modal:?}");
+        assert_eq!(behind_settings.len(), 1);
+    }
+
+    #[test]
+    fn single_pane_ctrl_click_on_a_link_behind_settings_opens_nothing() {
+        clear_launched();
+        let mut app = link_menu_test_app(URL);
+        let mut frames = Frames::new();
+        let pos = on_first_line(single_pane_editor_rect(&mut app, &mut frames));
+        app.settings_open = true;
+
+        frames.ctrl_click(&mut app, pos, single_pane_under_modal);
+        let launched_behind_settings = launched();
+        app.settings_open = false;
+        frames.ctrl_click(&mut app, pos, single_pane);
+
+        assert!(
+            launched_behind_settings.is_empty(),
+            "{launched_behind_settings:?}"
+        );
+        assert_eq!(launched(), vec![URL.to_string()]);
     }
 
     #[test]

@@ -118,11 +118,17 @@ pub struct EditorWidget<'a> {
     /// Maximum allowed zoom level (global setting). Used to clamp per-document
     /// zoom when the user zooms via Ctrl+scroll.
     pub max_zoom_level: f32,
-    /// When true and no modal dialog is open, `http://` and `https://` links
-    /// are underlined, a Ctrl+Click (Cmd+Click on macOS) on one sets
-    /// `activated_link`, a right-click on one sets `right_clicked_link`, and
-    /// holding Ctrl (Cmd) over one shows the pointing-hand cursor.
+    /// When true, `http://` and `https://` links are underlined unless a
+    /// modal dialog is open and `underline_links_under_modal` is off. While
+    /// no modal dialog is open, a Ctrl+Click (Cmd+Click on macOS) on one also
+    /// sets `activated_link`, a right-click on one sets `right_clicked_link`,
+    /// and holding Ctrl (Cmd) over one shows the pointing-hand cursor.
     pub clickable_links: bool,
+    /// When true, links are underlined while `clickable_links` is on even if
+    /// `modal_dialog_open` is set. `activated_link`, `right_clicked_link` and
+    /// the pointing-hand cursor stay unset while a modal dialog is open,
+    /// whatever this is.
+    pub underline_links_under_modal: bool,
     /// The link the user Ctrl+Clicked (Cmd+Clicked on macOS) during the last
     /// `show`, or `None`. The widget reports the link and never opens it.
     pub activated_link: Option<String>,
@@ -130,8 +136,8 @@ pub struct EditorWidget<'a> {
     /// `show`, or `None`. The widget reports the link and never opens it.
     pub right_clicked_link: Option<String>,
     /// Document char ranges `(start, end)` of the links on the visible lines
-    /// this frame. Empty when `clickable_links` is off or a modal dialog is
-    /// open.
+    /// this frame. Empty when `clickable_links` is off, or when a modal
+    /// dialog is open and `underline_links_under_modal` is off.
     pub(super) link_ranges: Vec<(usize, usize)>,
     /// Test-only capture of the vertical scrollbar track computed during the
     /// last `show`. `None` means the editor decided it needs no vertical
@@ -160,6 +166,7 @@ impl<'a> EditorWidget<'a> {
             auto_focus: true,
             max_zoom_level: 15.0,
             clickable_links: false,
+            underline_links_under_modal: false,
             activated_link: None,
             right_clicked_link: None,
             link_ranges: Vec::new(),
@@ -2032,6 +2039,7 @@ mod tests {
         assert!(!widget.show_special_chars);
         assert!(!widget.dialog_open);
         assert!(!widget.modal_dialog_open);
+        assert!(!widget.underline_links_under_modal);
         assert!(widget.auto_focus);
     }
 

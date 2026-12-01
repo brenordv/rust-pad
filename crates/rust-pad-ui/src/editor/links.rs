@@ -35,15 +35,23 @@ pub(super) struct LinkRangeCache {
 }
 
 impl<'a> EditorWidget<'a> {
-    /// Whether links are live this frame: true while `clickable_links` is on
-    /// and no modal dialog is open.
+    /// Whether pointer gestures on links are live this frame: true while
+    /// `clickable_links` is on and no modal dialog is open.
     fn links_live(&self) -> bool {
         self.clickable_links && !self.modal_dialog_open
     }
 
+    /// Whether links are underlined this frame: true while `clickable_links`
+    /// is on and either no modal dialog is open or
+    /// `underline_links_under_modal` is set.
+    fn links_underlined(&self) -> bool {
+        self.clickable_links && (!self.modal_dialog_open || self.underline_links_under_modal)
+    }
+
     /// Fills `link_ranges` with the document char ranges of the links on the
     /// logical lines visible this frame. Leaves it empty when
-    /// `clickable_links` is off or a modal dialog is open.
+    /// `clickable_links` is off, or when a modal dialog is open and
+    /// `underline_links_under_modal` is off.
     ///
     /// The ranges found are kept in the document's `RenderCache` with the
     /// `content_version` and the logical line range they cover, and reused
@@ -56,7 +64,7 @@ impl<'a> EditorWidget<'a> {
         total_visual_lines: usize,
     ) {
         self.link_ranges.clear();
-        if !self.links_live() {
+        if !self.links_underlined() {
             return;
         }
         let first_row = self.doc.scroll_y as usize;
@@ -632,6 +640,35 @@ mod tests {
 
         assert!(while_modal.is_empty(), "{while_modal:?}");
         assert_eq!(after_modal.len(), 1);
+    }
+
+    #[test]
+    fn links_are_underlined_under_a_modal_dialog_when_underline_links_under_modal_is_set() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        harness.modal_dialog_open = true;
+        harness.underline_links_under_modal = true;
+
+        let underlines = harness.link_underlines();
+
+        assert_eq!(underlines.len(), 1);
+    }
+
+    #[test]
+    fn a_link_underlined_under_a_modal_dialog_takes_no_ctrl_click_hover_or_right_click() {
+        let mut harness = Harness::new(LINE, true, false, 800.0);
+        let pos = harness.point(0, 10);
+        harness.modal_dialog_open = true;
+        harness.underline_links_under_modal = true;
+
+        let clicked = harness.click(pos, command_modifiers());
+        let caret_after_click = harness.doc.cursor.position;
+        let icon = harness.hover(pos, command_modifiers());
+        let right_clicked = harness.right_click(pos);
+
+        assert_eq!(clicked, None, "Ctrl+Click");
+        assert_eq!(caret_after_click, Position::new(0, 10), "Ctrl+Click caret");
+        assert_eq!(icon, CursorIcon::Default, "Ctrl hover");
+        assert_eq!(right_clicked, None, "right-click");
     }
 
     #[test]

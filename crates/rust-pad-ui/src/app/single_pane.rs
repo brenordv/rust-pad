@@ -62,6 +62,7 @@ impl App {
             editor.clickable_links = self.clickable_links;
             editor.dialog_open = dialog_open;
             editor.modal_dialog_open = modal_dialog_open;
+            editor.underline_links_under_modal = self.settings_open;
             editor.max_zoom_level = self.theme_ctrl.max_zoom_level;
             editor.bookmarks = Some(&self.bookmarks);
             editor.auto_focus = !sidebar_kbd_active;
