@@ -23,6 +23,11 @@
   on, launching rust-pad again (`rust-pad notes.txt`, `--new-file "text"`, or "Open with" in the file manager)
   opens the files in the running window, brings it forward, and opens no second window. It is off by default
   and works only with the standard data folder, not with `--portable`. See the README for its limits.
+- **A warning when the portable folder isn't private.** On Linux and macOS, when a `--portable` copy of rust-pad sits
+  in a folder other accounts on the computer can write to (one anyone can write to, or a shared group folder with the
+  sticky bit), every launch records a warning in Help → Problems. The warning names the folder, where portable mode
+  keeps the settings, unsaved tabs and undo history. Those accounts could read or change them through files they put
+  there first. Windows is not checked.
 
 ### Fixed
 - **The open workspace comes back after a restart or shutdown.** Settings, including whether the workspace sidebar

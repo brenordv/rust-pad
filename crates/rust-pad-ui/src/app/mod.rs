@@ -22,6 +22,7 @@ mod links;
 mod live_monitor;
 mod menu_bar;
 mod pass_trace;
+mod portable_folder;
 mod print;
 mod problems_dialog;
 mod recent_files;
@@ -548,6 +549,13 @@ impl App {
         };
         let (app_config, config_report) = AppConfig::load_or_create_with_report(&config_path);
         settings_persist::report_config_load(&config_path, &config_report);
+        if args.portable {
+            // The settings path is a file name joined onto a folder, so it
+            // always has a parent.
+            if let Some(folder) = config_path.parent() {
+                portable_folder::report_if_others_can_write(folder);
+            }
+        }
 
         let theme_ctrl = ThemeController::new(
             &app_config.current_theme,
