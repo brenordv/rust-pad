@@ -190,7 +190,35 @@ impl WorkspaceWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use tempfile::TempDir;
+
+    const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const EVENT_WAIT_LIMIT: Duration = Duration::from_secs(5);
+
+    /// Drains `watcher` every [`EVENT_POLL_INTERVAL`] and returns every event
+    /// gathered once `done` holds for them or [`EVENT_WAIT_LIMIT`] has passed.
+    fn poll_until(watcher: &WorkspaceWatcher, done: impl Fn(&[FsEvent]) -> bool) -> Vec<FsEvent> {
+        let deadline = Instant::now() + EVENT_WAIT_LIMIT;
+        let mut events = Vec::new();
+        loop {
+            events.extend(watcher.poll_events());
+            if done(&events) || Instant::now() >= deadline {
+                return events;
+            }
+            std::thread::sleep(EVENT_POLL_INTERVAL);
+        }
+    }
+
+    /// Returns `true` when `events` holds a `Removed` event for `path`'s file name.
+    fn has_removed_event_for(events: &[FsEvent], path: &Path) -> bool {
+        // Compare by file name, not full path: macOS FSEvents reports
+        // canonicalised paths (`/var` → `/private/var`), so the reported path
+        // won't equal the raw temp-dir path verbatim.
+        events
+            .iter()
+            .any(|e| matches!(e, FsEvent::Removed(p) if p.file_name() == path.file_name()))
+    }
 
     #[test]
     fn test_watcher_creation() {
@@ -398,18 +426,9 @@ mod tests {
 
         std::fs::remove_file(&file_path).expect("delete");
 
-        // Wait for debounce
-        std::thread::sleep(Duration::from_millis(800));
-
-        let events = watcher.poll_events();
-        // Compare by file name, not full path: macOS FSEvents reports
-        // canonicalised paths (`/var` → `/private/var`), so the reported path
-        // won't equal the raw temp-dir path verbatim.
-        let has_removed = events
-            .iter()
-            .any(|e| matches!(e, FsEvent::Removed(p) if p.file_name() == file_path.file_name()));
+        let events = poll_until(&watcher, |events| has_removed_event_for(events, &file_path));
         assert!(
-            has_removed,
+            has_removed_event_for(&events, &file_path),
             "Should receive Removed event after file deletion, got: {events:?}"
         );
     }

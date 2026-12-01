@@ -6358,20 +6358,17 @@ mod tests {
 
     #[test]
     fn test_refresh_problem_count_without_store() {
-        // Originally asserted `problems_unread == 0` on the assumption that
-        // the global store was never initialised inside the test binary.
-        // The `complete_copy_contents_*` tests now call
-        // `problem_log::init_for_tests`, so a parallel test may have
-        // populated the store. The contract under test is simply that
-        // `refresh_problem_count` reads the count without panicking and
-        // overwrites the stale `problems_unread = 99` to whatever the
-        // store reports.
         let mut app = test_app();
-        app.problems_unread = 99;
+        app.problems_unread = usize::MAX;
+        let before = crate::problem_log::unread_count();
+
         app.refresh_problem_count();
+
+        let after = crate::problem_log::unread_count();
         assert!(
-            app.problems_unread < 99,
-            "refresh must overwrite the stale sentinel (99) with the live count",
+            (before..=after).contains(&app.problems_unread),
+            "refresh must set problems_unread to the live count: got {}, live count {before} before and {after} after",
+            app.problems_unread,
         );
     }
 
