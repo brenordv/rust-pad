@@ -8,7 +8,7 @@
 mod io;
 mod multi_cursor;
 
-pub use io::validate_file_size;
+pub use io::{file_is_gone, validate_file_size, ExistingSave, ExternalChange, Recreate};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,9 +179,9 @@ pub struct Document {
     /// settled until the writing handle closes, so a later poll can read a
     /// higher mtime than the one recorded right after the write.
     pub last_self_write: Option<std::time::Instant>,
-    /// Whether an external file change has been detected but not yet acted on.
-    /// When true, the UI shows a prompt asking the user to reload or keep.
-    pub external_change_detected: bool,
+    /// A change to the file on disk that the user hasn't answered yet. While
+    /// it is `Some`, the UI asks about it when the document's tab is active.
+    pub external_change: Option<ExternalChange>,
     /// Monotonically increasing version counter, bumped on every buffer mutation.
     /// Used by UI caches (wrap map, occurrence highlights, etc.) to detect changes
     /// without comparing content.
@@ -270,7 +270,7 @@ impl Document {
             live_monitoring: false,
             last_known_mtime: None,
             last_self_write: None,
-            external_change_detected: false,
+            external_change: None,
             content_version: 0,
             cached_max_line_chars: None,
             cached_occurrences: None,

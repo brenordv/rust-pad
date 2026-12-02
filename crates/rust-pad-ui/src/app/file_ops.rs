@@ -10,6 +10,7 @@
 
 use crate::io_worker::{IoRequest, PendingSave, SaveAsContext};
 use rust_pad_config::session::generate_session_id;
+use rust_pad_core::document::ExternalChange;
 
 use super::{App, DialogState};
 
@@ -71,8 +72,15 @@ impl App {
     ///
     /// For file-backed documents, encodes content on the UI thread and
     /// writes on a background thread. For untitled documents, opens a
-    /// save-as dialog.
+    /// save-as dialog. A document whose file is gone from disk, with its
+    /// question pending, is kept instead
+    /// ([`keep_deleted_file`](App::keep_deleted_file)): written back only when
+    /// nothing at all is at its path.
     pub(crate) fn save_active(&mut self) {
+        if self.tabs.active_doc().external_change == Some(ExternalChange::Deleted) {
+            self.keep_deleted_file(self.tabs.active, "keep_ctrl_s");
+            return;
+        }
         let doc = self.tabs.active_doc();
         if let Some(path) = doc.file_path.clone() {
             let content = match doc.encode_for_save() {

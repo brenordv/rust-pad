@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rust_pad_core::document::Document;
+use rust_pad_core::document::{Document, ExternalChange};
 use rust_pad_core::encoding::LineEnding;
 use rust_pad_core::history::{HistoryConfig, PersistenceLayer};
 
@@ -256,6 +256,15 @@ impl TabManager {
     pub fn close_tab(&mut self, idx: usize) -> bool {
         if idx >= self.documents.len() {
             return false;
+        }
+        let doc = &self.documents[idx];
+        match doc.external_change {
+            Some(ExternalChange::Deleted) => tracing::info!(
+                file = %doc.title,
+                modified = doc.modified,
+                "Tab closed with its missing-file question open"
+            ),
+            Some(ExternalChange::Modified) | None => {}
         }
 
         if self.documents.len() <= 1 {

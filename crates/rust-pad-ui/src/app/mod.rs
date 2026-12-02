@@ -10,6 +10,7 @@ mod clipboard;
 mod close_guard;
 mod confirm_dialog;
 mod context_menu;
+mod deleted_files;
 mod drag_drop;
 mod editing;
 mod external_change_dialog;
@@ -214,6 +215,9 @@ pub struct App {
     /// Highlighted choice index for the active confirm dialog (close/reload).
     /// Reset to the safe default whenever a confirm dialog is raised.
     confirm_focus: usize,
+    /// What the File Not Found on Disk prompt remembers between frames, for
+    /// the document it last asked about; `None` once that question is gone.
+    deleted_prompt: Option<deleted_files::DeletedPrompt>,
     /// Test-only capture of split-pane geometry for each pane rendered in the
     /// last split frame: `(pane, pane_rect, editor_rect, vscroll_track)`. The
     /// vscroll track is `None` when that pane's editor needs no vertical
@@ -667,6 +671,7 @@ impl App {
             clipboard: arboard::Clipboard::new().ok(),
             dialog_state: DialogState::None,
             confirm_focus: 0,
+            deleted_prompt: None,
             folder_search_generation: 0,
             pending_find_nav: None,
             #[cfg(test)]
@@ -1324,6 +1329,7 @@ impl App {
         self.show_file_open_error_dialog(ctx);
         self.show_print_error_dialog(ctx);
         self.show_external_change_dialog(ctx);
+        self.show_deleted_file_prompt(ctx);
         self.show_settings_dialog(ctx);
 
         if self.about_open {
@@ -1745,6 +1751,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.filter_input_for_deleted_prompt(raw_input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.instance_tick(ctx);
         self.flush_tick(ctx);
@@ -1904,12 +1914,15 @@ impl eframe::App for App {
 
         // Live file monitoring: check for external changes every second.
         // Pass in-flight saves so the app's own writes are not misread as
-        // external changes.
-        self.live_monitor.tick(
+        // external changes. A question that changed shows in the next pass.
+        let question_changed = self.live_monitor.tick(
             &mut self.tabs,
             &self.io_activity.pending_saves,
             self.max_file_size_bytes,
         );
+        if question_changed {
+            ctx.request_repaint();
+        }
 
         // Workspace filesystem watcher: apply pending events to the tree
         self.tick_workspace_watcher();
@@ -1921,13 +1934,19 @@ impl eframe::App for App {
         // and the poll would never tick while idle otherwise.
         let system_poll_deadline = self.tick_system_theme_poll(&ctx);
 
-        let has_live_monitoring = self.tabs.documents.iter().any(|d| d.live_monitoring);
+        // A path waiting out the missing-file confirmation, or a pending
+        // missing-file question that closes on its own once the file is back,
+        // polls as often as live monitoring does.
+        let needs_file_poll = self.tabs.documents.iter().any(|d| {
+            d.live_monitoring
+                || d.external_change == Some(rust_pad_core::document::ExternalChange::Deleted)
+        }) || self.live_monitor.wants_poll_soon();
         let has_workspace_watcher = self.workspace_sidebar.watcher.is_some();
         let has_pending_io = self.io_activity.is_busy();
         let mut next_repaint = if has_pending_io {
             // Poll more frequently while I/O is in flight
             Duration::from_millis(100)
-        } else if has_live_monitoring || has_workspace_watcher {
+        } else if needs_file_poll || has_workspace_watcher {
             Duration::from_secs(1)
         } else if let Some(interval) = self.auto_save.repaint_interval() {
             interval.min(Duration::from_secs(FLUSH_INTERVAL_SECS))
@@ -2186,6 +2205,7 @@ mod tests {
             clipboard: None,
             dialog_state: DialogState::None,
             confirm_focus: 0,
+            deleted_prompt: None,
             folder_search_generation: 0,
             pending_find_nav: None,
             #[cfg(test)]
@@ -2918,10 +2938,14 @@ mod tests {
     }
 
     #[test]
-    fn test_is_modal_dialog_open_includes_external_change_detected() {
+    fn test_is_modal_dialog_open_includes_external_change() {
         let mut app = test_app();
         assert!(!app.is_modal_dialog_open());
-        app.tabs.active_doc_mut().external_change_detected = true;
+        app.tabs.active_doc_mut().external_change =
+            Some(rust_pad_core::document::ExternalChange::Modified);
+        assert!(app.is_modal_dialog_open());
+        app.tabs.active_doc_mut().external_change =
+            Some(rust_pad_core::document::ExternalChange::Deleted);
         assert!(app.is_modal_dialog_open());
     }
 

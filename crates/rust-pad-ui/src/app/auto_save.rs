@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use rust_pad_core::document::Document;
+use rust_pad_core::document::{Document, ExistingSave};
 
 use super::live_monitor::changed_on_disk;
 use super::App;
@@ -39,28 +39,30 @@ impl AutoSaveController {
     }
 
     /// Checks if it's time to auto-save and saves the modified file-backed
-    /// documents it may write.
+    /// documents it may write, into the files already at their paths: it
+    /// never creates a file.
     ///
-    /// A document is left unwritten while its file is flagged as changed on
-    /// disk, while a save of its path is in `pending_saves`, or when its file
-    /// on disk is newer than the time the document last recorded for it,
-    /// other than from the app's own recent write. A document whose save
-    /// fails is retried at every pass: the first failure of such a streak is
-    /// recorded in Help > Problems and the rest only in the log, and the first
-    /// save that works again ends the streak and says so there. Turning
-    /// auto-save off ends every streak.
+    /// A document is left unwritten while a question about its file is
+    /// pending (changed or gone), while a save of its path is in
+    /// `pending_saves`, when its file on disk is newer than the time the
+    /// document last recorded for it, other than from the app's own recent
+    /// write, or when nothing is at its path. A document whose save fails is
+    /// retried at every pass: the first failure of such a streak is recorded
+    /// in Help > Problems and the rest only in the log, and the first save
+    /// that works again ends the streak and says so there. Turning auto-save
+    /// off ends every streak.
     ///
     /// Returns `true` if auto-save ran.
     pub fn tick(&mut self, tabs: &mut TabManager, pending_saves: &[PendingSave]) -> bool {
-        self.tick_with(tabs, pending_saves, Document::save)
+        self.tick_with(tabs, pending_saves, Document::save_existing)
     }
 
-    /// [`Self::tick`], with `save` writing one document to its file.
+    /// [`Self::tick`], with `save` writing one document into its file.
     fn tick_with(
         &mut self,
         tabs: &mut TabManager,
         pending_saves: &[PendingSave],
-        mut save: impl FnMut(&mut Document) -> anyhow::Result<()>,
+        mut save: impl FnMut(&mut Document) -> anyhow::Result<ExistingSave>,
     ) -> bool {
         if !self.enabled {
             // Nothing is retried while auto-save is off, so no streak goes on.
@@ -73,6 +75,7 @@ impl AutoSaveController {
         let was_failing = std::mem::take(&mut self.failing);
         let started = Instant::now();
         let mut tried = 0_usize;
+        let mut missing = 0_usize;
         for doc in &mut tabs.documents {
             let Some(path) = doc.file_path.clone() else {
                 continue;
@@ -86,10 +89,14 @@ impl AutoSaveController {
             }
             tried += 1;
             match save(doc) {
-                Ok(()) if was_failing.contains(&doc.id) => {
+                Ok(ExistingSave::Missing) => {
+                    missing += 1;
+                    tracing::debug!(file = %doc.title, reason = "missing", "Auto-save skipped");
+                }
+                Ok(ExistingSave::Saved) if was_failing.contains(&doc.id) => {
                     info_problem(&format!("Auto-save of '{}' works again.", doc.title));
                 }
-                Ok(()) => {}
+                Ok(ExistingSave::Saved) => {}
                 Err(e) => {
                     take_time_left_by_failed_save(doc, &path, on_disk);
                     if was_failing.contains(&doc.id) {
@@ -112,7 +119,13 @@ impl AutoSaveController {
         if tried > 0 {
             let failed = self.failing.len();
             let save_ms = started.elapsed().as_secs_f64() * 1000.0;
-            tracing::debug!(saved = tried - failed, failed, save_ms, "Auto-save ran");
+            tracing::debug!(
+                saved = tried - failed - missing,
+                failed,
+                missing,
+                save_ms,
+                "Auto-save ran"
+            );
         }
         self.last_save = Instant::now();
         true
@@ -135,17 +148,16 @@ fn modified_time(path: &Path) -> Option<SystemTime> {
 }
 
 /// Whether auto-save leaves `doc`, whose file is at `path`, unwritten this
-/// pass: the file is flagged as changed on disk and the File Changed on Disk
-/// question about it is not answered yet, a save of `path` is in
-/// `pending_saves`, or the file's time now, `on_disk`, shows a change made
-/// since the document last recorded the file's time.
+/// pass: a question about its file (changed or gone) is not answered yet, a
+/// save of `path` is in `pending_saves`, or the file's time now, `on_disk`,
+/// shows a change made since the document last recorded the file's time.
 fn must_wait(
     doc: &Document,
     path: &Path,
     on_disk: Option<SystemTime>,
     pending_saves: &[PendingSave],
 ) -> bool {
-    if doc.external_change_detected {
+    if doc.external_change.is_some() {
         tracing::trace!(file = %doc.title, reason = "flagged", "Auto-save skipped");
         return true;
     }
@@ -207,6 +219,8 @@ mod tests {
     use eframe::egui::ViewportId;
 
     use super::*;
+    use rust_pad_core::document::ExternalChange;
+
     use crate::app::flush_tick::tests::{
         repaint_requests_from_minimized_logic, run_minimized_logic,
     };
@@ -218,13 +232,15 @@ mod tests {
         AutoSaveController::new(true, 0)
     }
 
-    /// A tab manager whose active tab is modified and saves to a file in a
-    /// folder of `dir` that doesn't exist, so every save of it fails.
+    /// A tab manager whose active tab is modified and saves to a path in
+    /// `dir` that holds a folder, so every save of it fails.
     fn unsavable_doc(dir: &Path, title: &str) -> TabManager {
         let mut tabs = TabManager::new();
         let doc = tabs.active_doc_mut();
         doc.title = title.to_string();
-        doc.file_path = Some(dir.join("missing").join(title));
+        let path = dir.join(title);
+        std::fs::create_dir(&path).unwrap();
+        doc.file_path = Some(path);
         doc.insert_text("unsaved");
         tabs
     }
@@ -368,7 +384,7 @@ mod tests {
     fn tick_leaves_a_flagged_document_unwritten() {
         let dir = tempfile::tempdir().unwrap();
         let (mut tabs, path) = edited_file(dir.path(), "flagged.txt");
-        tabs.active_doc_mut().external_change_detected = true;
+        tabs.active_doc_mut().external_change = Some(ExternalChange::Modified);
 
         due_controller().tick(&mut tabs, &[]);
 
@@ -445,6 +461,60 @@ mod tests {
         assert_eq!(tabs.active_doc().last_known_mtime, Some(recorded));
     }
 
+    // ── a file gone from disk ───────────────────────────────────────
+
+    #[test]
+    fn auto_save_never_recreates_a_deleted_file() {
+        crate::problem_log::init_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tabs, path) = edited_file(dir.path(), "auto-save-deleted.txt");
+        std::fs::remove_file(&path).unwrap();
+        let baseline = crate::problem_log::snapshot_record_count();
+
+        due_controller().tick(&mut tabs, &[]);
+
+        assert!(!path.exists());
+        assert!(tabs.active_doc().modified);
+        assert_eq!(logged_count(baseline, "auto-save-deleted.txt"), 0);
+    }
+
+    #[test]
+    fn auto_save_skips_a_file_whose_folder_is_gone_without_a_record() {
+        crate::problem_log::init_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("gone");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut tabs, path) = edited_file(&folder, "auto-save-folder-gone.txt");
+        std::fs::remove_dir_all(&folder).unwrap();
+        let baseline = crate::problem_log::snapshot_record_count();
+
+        due_controller().tick(&mut tabs, &[]);
+
+        assert!(!folder.exists());
+        assert!(!path.exists());
+        assert!(tabs.active_doc().modified);
+        assert_eq!(logged_count(baseline, "auto-save-folder-gone.txt"), 0);
+    }
+
+    #[test]
+    fn a_file_that_vanishes_at_the_write_is_skipped_not_failed() {
+        crate::problem_log::init_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = unsavable_doc(dir.path(), "auto-save-vanished.txt");
+        let mut ctrl = due_controller();
+        let baseline = crate::problem_log::snapshot_record_count();
+        ctrl.tick(&mut tabs, &[]);
+        ctrl.tick_with(&mut tabs, &[], |_| Ok(ExistingSave::Missing));
+
+        ctrl.tick(&mut tabs, &[]);
+
+        assert!(tabs.active_doc().modified);
+        assert_eq!(
+            logged_count(baseline, "Auto-save failed for 'auto-save-vanished.txt'"),
+            2
+        );
+    }
+
     // ── failing streaks ─────────────────────────────────────────────
 
     #[test]
@@ -472,7 +542,9 @@ mod tests {
         let mut ctrl = due_controller();
         let baseline = crate::problem_log::snapshot_record_count();
         ctrl.tick(&mut tabs, &[]);
-        std::fs::create_dir(dir.path().join("missing")).unwrap();
+        let path = dir.path().join("auto-save-recovery.txt");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "").unwrap();
 
         ctrl.tick(&mut tabs, &[]);
 
@@ -493,9 +565,9 @@ mod tests {
         let mut ctrl = due_controller();
         let baseline = crate::problem_log::snapshot_record_count();
         ctrl.tick(&mut tabs, &[]);
-        tabs.active_doc_mut().external_change_detected = true;
+        tabs.active_doc_mut().external_change = Some(ExternalChange::Modified);
         ctrl.tick(&mut tabs, &[]);
-        tabs.active_doc_mut().external_change_detected = false;
+        tabs.active_doc_mut().external_change = None;
 
         ctrl.tick(&mut tabs, &[]);
 

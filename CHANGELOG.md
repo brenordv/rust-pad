@@ -34,6 +34,16 @@
   there first. Windows is not checked.
 
 ### Fixed
+- **A file deleted on disk no longer comes back on its own.** Auto-save wrote a tab over its path at every interval, so
+  a file deleted, moved or renamed outside rust-pad while its tab was open came back again and again. Auto-save now
+  writes only into a file that is still there. When an open file's path stays empty for 3 seconds, the File Not Found on
+  Disk prompt asks about that tab: Keep writes the tab's text back as a new file, but never over a file that came back,
+  through a link, or into a folder that is gone, and Discard closes the tab, asking first when it has unsaved changes.
+  From the keyboard, Ctrl+S (Cmd+S on macOS) keeps it and Ctrl+W discards it; other keys don't answer the prompt, since
+  it can open while you type. Help > Problems records when the file goes missing and when it comes back; a file that
+  comes back with another time than rust-pad recorded gets the File Changed on Disk question instead. Live-monitored
+  tabs aren't asked. Deleting an open file or folder from the workspace sidebar now closes its tabs, and the sidebar
+  Delete is refused while one of those tabs has unsaved changes or another prompt is open.
 - **The open workspace comes back after a restart or shutdown.** Settings, including whether the workspace sidebar
   was open, were saved only when rust-pad closed normally, so after Windows restarted or shut down with rust-pad
   still open, the next start didn't reopen the workspace, and other settings changed since the last normal close

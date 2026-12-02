@@ -974,12 +974,7 @@ impl App {
                 self.open_file_path(&path);
             }
             SidebarAction::DeleteFile(path) => {
-                if let Err(e) = trash::delete(&path) {
-                    crate::problem_log::warn_problem(&format!(
-                        "Failed to delete '{}': {e}",
-                        path.display()
-                    ));
-                }
+                self.delete_workspace_entry(&path);
             }
             SidebarAction::AddFolder => {
                 self.add_folder_to_workspace();
@@ -3318,6 +3313,19 @@ mod tests {
             std::fs::read_to_string(folder.path().join("ideas.md")).unwrap(),
             "edited original",
         );
+    }
+
+    #[test]
+    fn renaming_from_the_sidebar_never_asks_about_the_old_path() {
+        let (mut app, _store, _folder, old) = app_with_workspace_file("asked.md");
+        app.tabs.open_file(&old).unwrap();
+        let mut monitor = crate::app::LiveMonitorController::due();
+
+        app.rename_entry_in_workspace(&old, "renamed.md");
+        monitor.tick(&mut app.tabs, &[], None);
+
+        assert_eq!(app.tabs.active_doc().external_change, None);
+        assert!(!monitor.wants_poll_soon());
     }
 
     fn dir_names(dir: &Path) -> Vec<String> {

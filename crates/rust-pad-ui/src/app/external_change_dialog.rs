@@ -1,18 +1,20 @@
 //! Dialog for prompting the user when an open file has been modified externally.
 
+use rust_pad_core::document::ExternalChange;
+
 use super::App;
 use crate::app::chrome::{self, DialogOptions};
 
 impl App {
-    /// Returns the index of the active document iff it has a pending
-    /// external change. Inactive tabs with the flag set are deliberately
-    /// ignored; the prompt only surfaces when the user is actually looking
-    /// at the affected tab. Switching to a flagged tab will surface the
-    /// prompt on the next frame.
+    /// Returns the index of the active document iff a question about its file
+    /// (changed or gone) is pending. Inactive tabs with a question are
+    /// deliberately ignored; the prompt only surfaces when the user is
+    /// actually looking at the affected tab. Switching to a flagged tab will
+    /// surface the prompt on the next frame.
     pub(crate) fn pending_external_change_idx(&self) -> Option<usize> {
         let active = self.tabs.active;
         let doc = self.tabs.documents.get(active)?;
-        if doc.external_change_detected {
+        if doc.external_change.is_some() {
             Some(active)
         } else {
             None
@@ -28,7 +30,7 @@ impl App {
         if let Err(e) = doc.reload_from_disk(self.max_file_size_bytes) {
             crate::problem_log::warn_problem(&format!("Reload failed for '{}': {e:#}", doc.title));
         }
-        doc.external_change_detected = false;
+        doc.external_change = None;
     }
 
     /// Handles the "Keep My Version" action for a document with an external change.
@@ -41,10 +43,12 @@ impl App {
         if let Some(path) = &doc.file_path {
             doc.last_known_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         }
-        doc.external_change_detected = false;
+        doc.external_change = None;
     }
 
-    /// Shows a modal dialog when any document has `external_change_detected = true`.
+    /// Shows a modal dialog when the active document's file changed on disk
+    /// (`external_change` is `Modified`). A file gone from disk has its own
+    /// prompt, in `deleted_files`.
     ///
     /// Processes one document at a time. On "Reload", reloads from disk.
     /// On "Keep My Version", marks the document as modified and updates
@@ -53,6 +57,10 @@ impl App {
         let Some(idx) = self.pending_external_change_idx() else {
             return;
         };
+        match self.tabs.documents[idx].external_change {
+            Some(ExternalChange::Modified) => {}
+            Some(ExternalChange::Deleted) | None => return,
+        }
 
         let title = self.tabs.documents[idx].title.clone();
         let has_unsaved = self.tabs.documents[idx].modified;
@@ -109,6 +117,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use rust_pad_core::document::ExternalChange;
+
     use super::super::tests::test_app;
 
     #[test]
@@ -120,7 +130,7 @@ mod tests {
     #[test]
     fn pending_external_change_idx_returns_active_when_flagged() {
         let mut app = test_app();
-        app.tabs.active_doc_mut().external_change_detected = true;
+        app.tabs.active_doc_mut().external_change = Some(ExternalChange::Modified);
         assert_eq!(app.pending_external_change_idx(), Some(app.tabs.active));
     }
 
@@ -130,7 +140,7 @@ mod tests {
         // Open a second tab and switch to it; flag the inactive (first) tab.
         app.new_tab();
         assert_eq!(app.tabs.active, 1);
-        app.tabs.documents[0].external_change_detected = true;
+        app.tabs.documents[0].external_change = Some(ExternalChange::Modified);
         // Active doc is not flagged → no prompt.
         assert_eq!(app.pending_external_change_idx(), None);
         // Switch back to flagged tab → prompt now surfaces.
@@ -147,13 +157,13 @@ mod tests {
         let mut app = test_app();
         app.tabs.open_file(&file).unwrap();
         let idx = app.tabs.active;
-        app.tabs.documents[idx].external_change_detected = true;
+        app.tabs.documents[idx].external_change = Some(ExternalChange::Modified);
 
         // Modify file externally
         std::fs::write(&file, "new content\n").unwrap();
 
         app.accept_external_reload(idx);
-        assert!(!app.tabs.documents[idx].external_change_detected);
+        assert_eq!(app.tabs.documents[idx].external_change, None);
         assert!(app.tabs.documents[idx]
             .buffer
             .to_string()
@@ -169,11 +179,11 @@ mod tests {
         let mut app = test_app();
         app.tabs.open_file(&file).unwrap();
         let idx = app.tabs.active;
-        app.tabs.documents[idx].external_change_detected = true;
+        app.tabs.documents[idx].external_change = Some(ExternalChange::Modified);
         app.tabs.documents[idx].modified = false;
 
         app.dismiss_external_change(idx);
-        assert!(!app.tabs.documents[idx].external_change_detected);
+        assert_eq!(app.tabs.documents[idx].external_change, None);
         assert!(app.tabs.documents[idx].modified);
         assert!(app.tabs.documents[idx].last_known_mtime.is_some());
     }
@@ -193,7 +203,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(&file, "v2\n").unwrap();
 
-        app.tabs.documents[idx].external_change_detected = true;
+        app.tabs.documents[idx].external_change = Some(ExternalChange::Modified);
         app.dismiss_external_change(idx);
 
         // Mtime should be updated to the new file's mtime

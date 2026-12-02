@@ -3,8 +3,11 @@
 //! Handles opening files from disk (with encoding/line-ending detection),
 //! saving documents back to disk, and managing persistent undo history.
 
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -19,6 +22,68 @@ use crate::history::{
 use crate::indent::detect_indent;
 
 use super::{Document, LineChangeState, ScrollbarDrag};
+
+/// A change to a document's file on disk that the user hasn't answered yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalChange {
+    /// Another program changed or replaced the file since the document last
+    /// read or wrote it.
+    Modified,
+    /// Nothing has been at the document's path for a while: the file, or a
+    /// folder on its path, is gone, or the drive or share holding it can't be
+    /// reached.
+    Deleted,
+}
+
+/// The outcome of a save into the file already at a document's path, which
+/// never creates one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingSave {
+    /// The file at the document's path now holds the document's text.
+    Saved,
+    /// Nothing is at the document's path, so nothing was written and the
+    /// document is unchanged.
+    Missing,
+}
+
+/// The outcome of creating a document's file at its path only when nothing
+/// is there: the file was written, or what was found instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recreate {
+    /// A new file at the document's path holds the document's text.
+    Recreated,
+    /// Something is at the path again; this is its modification time. Nothing
+    /// was written.
+    AlreadyThere(SystemTime),
+    /// The path is a symbolic link to nothing. Nothing was written.
+    DanglingLink,
+    /// A folder on the path doesn't exist. Nothing was created.
+    FolderMissing,
+}
+
+/// Whether `error` says nothing is at the path it was about: the file, or a
+/// folder on its path, doesn't exist.
+pub fn file_is_gone(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// What is at `path`, where an exclusive create found an entry: a file (or
+/// folder) with its modification time, or a symbolic link to nothing.
+///
+/// # Errors
+///
+/// Returns an error when the entry can't be checked (a link loop, a time
+/// that can't be read).
+fn entry_at(path: &Path) -> Result<Recreate> {
+    match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(time) => Ok(Recreate::AlreadyThere(time)),
+        Err(e) if file_is_gone(&e) => Ok(Recreate::DanglingLink),
+        Err(e) => {
+            Err(anyhow::Error::from(e)
+                .context(format!("couldn't check what is at {}", path.display())))
+        }
+    }
+}
 
 /// Validates that a file's size is within the given limit.
 ///
@@ -133,7 +198,7 @@ impl Document {
             live_monitoring: false,
             last_known_mtime: std::fs::metadata(path).and_then(|m| m.modified()).ok(),
             last_self_write: None,
-            external_change_detected: false,
+            external_change: None,
             content_version: 0,
             cached_max_line_chars: None,
             cached_occurrences: None,
@@ -181,7 +246,101 @@ impl Document {
 
         std::fs::write(path, &bytes)
             .with_context(|| format!("failed to write file: {}", path.display()))?;
+        self.record_save(path);
+        Ok(())
+    }
 
+    /// Saves the document into the file already at its path, never creating
+    /// one: the file is opened for writing without being created, truncated,
+    /// and written through the same handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the document has no path, its text can't be
+    /// encoded, or the file can't be opened or written. Nothing at the path is
+    /// [`ExistingSave::Missing`], not an error.
+    pub fn save_existing(&mut self) -> Result<ExistingSave> {
+        let path = self
+            .file_path
+            .clone()
+            .context("no file path set for this document")?;
+        let bytes = self.encode_for_save()?;
+        let mut file = match OpenOptions::new().write(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if file_is_gone(&e) => return Ok(ExistingSave::Missing),
+            Err(e) => {
+                return Err(anyhow::Error::from(e)
+                    .context(format!("failed to write file: {}", path.display())))
+            }
+        };
+        file.set_len(0)
+            .and_then(|()| file.write_all(&bytes))
+            .with_context(|| format!("failed to write file: {}", path.display()))?;
+        // Windows settles the file's time when the writing handle closes.
+        drop(file);
+        self.record_save(&path);
+        Ok(ExistingSave::Saved)
+    }
+
+    /// Creates the document's file at its path from `bytes`, the document's
+    /// encoded text, only when nothing at all is at the path: it never writes
+    /// over an entry, never through a symbolic link, and never creates a
+    /// folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the document has no path, the file can't be
+    /// created, the entry at the path can't be checked, or the write fails
+    /// after the file was created. In that last case the document keeps its
+    /// text unsaved and takes the time of the file left at the path.
+    pub fn recreate(&mut self, bytes: &[u8]) -> Result<Recreate> {
+        self.recreate_with(bytes, |file, bytes| file.write_all(bytes))
+    }
+
+    /// [`Self::recreate`], with `write` writing the bytes into the new file.
+    fn recreate_with(
+        &mut self,
+        bytes: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<Recreate> {
+        let path = self
+            .file_path
+            .clone()
+            .context("no file path set for this document")?;
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return entry_at(&path),
+            Err(e) if file_is_gone(&e) => return Ok(Recreate::FolderMissing),
+            Err(e) => {
+                return Err(anyhow::Error::from(e)
+                    .context(format!("failed to create file: {}", path.display())))
+            }
+        };
+        let written = write(&mut file, bytes);
+        drop(file);
+        if let Err(e) = written {
+            // The file at the path is the one this call created, holding part
+            // of the text at most: its time is the document's own, and the
+            // document's text is unsaved. A time that can't be read leaves no
+            // baseline.
+            self.last_known_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            self.last_self_write = Some(Instant::now());
+            self.modified = true;
+            self.external_change = None;
+            return Err(anyhow::Error::from(e).context(format!(
+                "failed to write file: {}; the file there may be incomplete, and the document keeps \
+                 its text unsaved",
+                path.display()
+            )));
+        }
+        self.record_save(&path);
+        Ok(Recreate::Recreated)
+    }
+
+    /// Records a write of the document's text to `path` that just finished,
+    /// with its handle closed: the document reads as saved there, and a
+    /// pending Deleted question is answered, since the file is back.
+    fn record_save(&mut self, path: &Path) {
         self.file_path = Some(path.to_path_buf());
         self.title = path
             .file_name()
@@ -190,15 +349,22 @@ impl Document {
         self.modified = false;
         self.last_saved_at = Some(chrono::Local::now());
         self.last_known_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        self.last_self_write = Some(std::time::Instant::now());
-
+        self.last_self_write = Some(Instant::now());
         for change in &mut self.line_changes {
             if *change == LineChangeState::Modified {
                 *change = LineChangeState::Saved;
             }
         }
+        self.answer_deleted_question();
+    }
 
-        Ok(())
+    /// Clears a pending Deleted question, which a write to the document's
+    /// path answers. A Modified question stays for the user.
+    fn answer_deleted_question(&mut self) {
+        match self.external_change {
+            Some(ExternalChange::Deleted) => self.external_change = None,
+            Some(ExternalChange::Modified) | None => {}
+        }
     }
 
     /// Encodes the document content for saving: applies line endings and
@@ -228,7 +394,8 @@ impl Document {
             .unwrap_or_else(|| "Untitled".to_string());
         self.last_saved_at = Some(chrono::Local::now());
         self.last_known_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        self.last_self_write = Some(std::time::Instant::now());
+        self.last_self_write = Some(Instant::now());
+        self.answer_deleted_question();
 
         if self.content_version == saved_version {
             self.modified = false;
@@ -700,6 +867,212 @@ mod tests {
         doc.undo();
 
         assert_eq!(doc.buffer.to_string(), "two");
+    }
+
+    // ── saves into an existing file, and recreating a missing one ─────
+
+    /// Writes "on disk" to `name` in `dir`, opens it, and types "edited " at
+    /// its start.
+    fn edited_document(dir: &Path, name: &str) -> (Document, std::path::PathBuf) {
+        let path = dir.join(name);
+        std::fs::write(&path, "on disk").unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        doc.insert_text("edited ");
+        (doc, path)
+    }
+
+    fn encoded(doc: &Document) -> Vec<u8> {
+        doc.encode_for_save().unwrap()
+    }
+
+    #[test]
+    fn save_existing_writes_the_file_and_marks_the_document_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "existing.txt");
+
+        let outcome = doc.save_existing().unwrap();
+
+        assert_eq!(outcome, ExistingSave::Saved);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited on disk");
+        assert!(!doc.modified);
+        assert_eq!(
+            doc.last_known_mtime,
+            Some(std::fs::metadata(&path).unwrap().modified().unwrap())
+        );
+    }
+
+    #[test]
+    fn save_existing_leaves_a_deleted_file_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "deleted.txt");
+        let baseline = doc.last_known_mtime;
+        std::fs::remove_file(&path).unwrap();
+
+        let outcome = doc.save_existing().unwrap();
+
+        assert_eq!(outcome, ExistingSave::Missing);
+        assert!(!path.exists());
+        assert!(doc.modified);
+        assert_eq!(doc.file_path.as_deref(), Some(path.as_path()));
+        assert_eq!(doc.last_known_mtime, baseline);
+    }
+
+    #[test]
+    fn recreate_writes_the_text_to_a_missing_file_and_answers_the_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "recreate.txt");
+        std::fs::remove_file(&path).unwrap();
+        doc.external_change = Some(ExternalChange::Deleted);
+        let bytes = encoded(&doc);
+
+        let outcome = doc.recreate(&bytes).unwrap();
+
+        assert_eq!(outcome, Recreate::Recreated);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited on disk");
+        assert!(!doc.modified);
+        assert_eq!(doc.external_change, None);
+    }
+
+    #[test]
+    fn recreate_leaves_a_file_that_came_back_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "came-back.txt");
+        std::fs::write(&path, "another program").unwrap();
+        let on_disk = std::fs::metadata(&path).unwrap().modified().unwrap();
+        doc.external_change = Some(ExternalChange::Deleted);
+        let bytes = encoded(&doc);
+
+        let outcome = doc.recreate(&bytes).unwrap();
+
+        assert_eq!(outcome, Recreate::AlreadyThere(on_disk));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program");
+        assert!(doc.modified);
+    }
+
+    #[test]
+    fn recreate_makes_no_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("gone");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut doc, _path) = edited_document(&folder, "in-gone.txt");
+        std::fs::remove_dir_all(&folder).unwrap();
+        doc.external_change = Some(ExternalChange::Deleted);
+        let bytes = encoded(&doc);
+
+        let outcome = doc.recreate(&bytes).unwrap();
+
+        assert_eq!(outcome, Recreate::FolderMissing);
+        assert!(!folder.exists());
+        assert_eq!(doc.external_change, Some(ExternalChange::Deleted));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recreate_refuses_a_dangling_symlink_at_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "linked.txt");
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.path().join("target.txt");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let bytes = encoded(&doc);
+
+        let outcome = doc.recreate(&bytes).unwrap();
+
+        assert_eq!(outcome, Recreate::DanglingLink);
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recreate_reports_a_link_loop_as_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "loop.txt");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let bytes = encoded(&doc);
+
+        let error = doc.recreate(&bytes).unwrap_err();
+
+        assert!(format!("{error:#}").contains("couldn't check what is at"));
+        assert!(doc.modified);
+    }
+
+    #[test]
+    fn recreate_that_fails_after_creating_the_file_leaves_it_unsaved_with_the_files_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "partial.txt");
+        std::fs::remove_file(&path).unwrap();
+        doc.modified = false;
+        doc.external_change = Some(ExternalChange::Deleted);
+        let bytes = encoded(&doc);
+
+        let error = doc
+            .recreate_with(&bytes, |_, _| {
+                Err(std::io::Error::new(ErrorKind::StorageFull, "disk full"))
+            })
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("may be incomplete"));
+        assert!(path.exists());
+        assert!(doc.modified);
+        assert_eq!(doc.external_change, None);
+        assert!(doc.last_self_write.is_some());
+        assert_eq!(
+            doc.last_known_mtime,
+            Some(std::fs::metadata(&path).unwrap().modified().unwrap())
+        );
+    }
+
+    #[test]
+    fn save_to_answers_a_deleted_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "save-to.txt");
+        std::fs::remove_file(&path).unwrap();
+        doc.external_change = Some(ExternalChange::Deleted);
+
+        doc.save_to(&path).unwrap();
+
+        assert_eq!(doc.external_change, None);
+    }
+
+    #[test]
+    fn mark_saved_answers_a_deleted_question() {
+        let mut doc = Document::new();
+        doc.insert_text("text");
+        doc.external_change = Some(ExternalChange::Deleted);
+        let version = doc.content_version;
+
+        doc.mark_saved(Path::new("marked.txt"), version);
+
+        assert_eq!(doc.external_change, None);
+    }
+
+    #[test]
+    fn a_save_leaves_a_modified_question_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, path) = edited_document(dir.path(), "modified-question.txt");
+        doc.external_change = Some(ExternalChange::Modified);
+
+        doc.save_to(&path).unwrap();
+
+        assert_eq!(doc.external_change, Some(ExternalChange::Modified));
+    }
+
+    #[test]
+    fn file_is_gone_is_true_only_for_not_found_and_not_a_directory() {
+        let gone = [ErrorKind::NotFound, ErrorKind::NotADirectory];
+        let not_gone = [
+            ErrorKind::PermissionDenied,
+            ErrorKind::TimedOut,
+            ErrorKind::StaleNetworkFileHandle,
+            ErrorKind::Other,
+        ];
+
+        let gone_verdicts = gone.map(|kind| file_is_gone(&std::io::Error::from(kind)));
+        let not_gone_verdicts = not_gone.map(|kind| file_is_gone(&std::io::Error::from(kind)));
+
+        assert_eq!(gone_verdicts, [true, true]);
+        assert_eq!(not_gone_verdicts, [false, false, false, false]);
     }
 
     #[test]
