@@ -15,6 +15,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use bincode::Options;
+#[cfg(all(unix, not(target_os = "macos")))]
+use redb::{backends::FileBackend, Builder};
 use redb::{Database, DatabaseError};
 use serde::de::DeserializeOwned;
 
@@ -49,13 +51,30 @@ pub(crate) fn open_or_create_db(path: &Path, label: &str) -> Result<Database> {
 /// Returns the error from `Database::create`, including
 /// [`DatabaseError::DatabaseAlreadyOpen`] while another handle holds the
 /// file.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(unix))]
 pub fn create_database(path: &Path) -> Result<Database, DatabaseError> {
     Database::create(path)
 }
 
 /// Opens (or creates) the redb database at `path` as [`Database::create`]
-/// does: a missing or empty file gets a new database.
+/// does: a missing or empty file gets a new database. A missing file is
+/// created owner-only (0600).
+///
+/// # Errors
+///
+/// Returns an I/O error if the file can't be opened, and otherwise the
+/// error redb's open returns, including
+/// [`DatabaseError::DatabaseAlreadyOpen`] while another handle holds the
+/// file.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn create_database(path: &Path) -> Result<Database, DatabaseError> {
+    let file = crate::permissions::open_owner_only(path)?;
+    Builder::new().create_with_backend(FileBackend::new(file))
+}
+
+/// Opens (or creates) the redb database at `path` as [`Database::create`]
+/// does: a missing or empty file gets a new database. A missing file is
+/// created owner-only (0600).
 ///
 /// The database's syncs fall back to a plain `fsync` where the file system
 /// refuses the full flush macOS asks for (an SMB share), so its commits
@@ -277,5 +296,38 @@ mod tests {
         let garbage = [0xFFu8, 0xFF, 0xFF, 0xFF];
         let decoded: Option<(String, u32)> = deserialize_record(&garbage, 1024, "test");
         assert!(decoded.is_none());
+    }
+
+    #[cfg(unix)]
+    mod owner_only_store_files {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::*;
+
+        fn mode_of(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn create_database_creates_an_owner_only_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("new.redb");
+
+            let _db = create_database(&path).unwrap();
+
+            assert_eq!(mode_of(&path), 0o600);
+        }
+
+        #[test]
+        fn open_or_create_db_makes_an_existing_looser_store_file_owner_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("existing.redb");
+            drop(create_database(&path).unwrap());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let _db = open_or_create_db(&path, "test").unwrap();
+
+            assert_eq!(mode_of(&path), 0o600);
+        }
     }
 }

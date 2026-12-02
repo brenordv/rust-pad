@@ -61,10 +61,35 @@ pub enum Recreate {
     FolderMissing,
 }
 
+/// The permission bits of a Unix mode: read, write and execute for the
+/// owner, the group and others. A mode's set-user-ID, set-group-ID and
+/// sticky bits lie outside them.
+#[cfg(unix)]
+const PERMISSION_BITS: u32 = 0o777;
+
+/// The mode a file is recreated with when no permission bits are on record
+/// for it: read and write for the owner only.
+#[cfg(unix)]
+const OWNER_ONLY_MODE: u32 = 0o600;
+
 /// Whether `error` says nothing is at the path it was about: the file, or a
 /// folder on its path, doesn't exist.
 pub fn file_is_gone(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The permission bits of the file `metadata` describes.
+#[cfg(unix)]
+fn permission_bits(metadata: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(metadata.permissions().mode() & PERMISSION_BITS)
+}
+
+/// The permission bits of the file `metadata` describes: always `None`, as
+/// Windows keeps no such bits.
+#[cfg(not(unix))]
+fn permission_bits(_metadata: &std::fs::Metadata) -> Option<u32> {
+    None
 }
 
 /// What is at `path`, where an exclusive create found an entry: a file (or
@@ -174,7 +199,7 @@ impl Document {
             None => UndoManager::in_memory(),
         };
 
-        Ok(Self {
+        let mut doc = Self {
             id: super::next_document_id(),
             buffer,
             cursor: crate::cursor::Cursor::new(),
@@ -196,7 +221,8 @@ impl Document {
             scroll_to_cursor: false,
             last_saved_at: None,
             live_monitoring: false,
-            last_known_mtime: std::fs::metadata(path).and_then(|m| m.modified()).ok(),
+            last_known_mtime: None,
+            last_known_mode: None,
             last_self_write: None,
             external_change: None,
             content_version: 0,
@@ -206,7 +232,9 @@ impl Document {
             pinned: false,
             tab_color: None,
             zoom_level: 1.0,
-        })
+        };
+        doc.record_file_state(path);
+        Ok(doc)
     }
 
     /// Internal open shared by `open()` and `open_with_persistence()`.
@@ -285,7 +313,9 @@ impl Document {
     /// Creates the document's file at its path from `bytes`, the document's
     /// encoded text, only when nothing at all is at the path: it never writes
     /// over an entry, never through a symbolic link, and never creates a
-    /// folder.
+    /// folder. On Unix the new file gets the permission bits recorded in
+    /// [`Self::last_known_mode`] (less what the process umask clears), or
+    /// owner-only (0600) when none are recorded.
     ///
     /// # Errors
     ///
@@ -307,7 +337,16 @@ impl Document {
             .file_path
             .clone()
             .context("no file path set for this document")?;
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        let mode = self.last_known_mode.unwrap_or(OWNER_ONLY_MODE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = match options.open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return entry_at(&path),
             Err(e) if file_is_gone(&e) => return Ok(Recreate::FolderMissing),
@@ -316,14 +355,22 @@ impl Document {
                     .context(format!("failed to create file: {}", path.display())))
             }
         };
+        // The mode is the one passed to the create, before the umask.
+        #[cfg(unix)]
+        tracing::debug!(
+            file = %self.title,
+            requested_mode = %format!("{mode:04o}"),
+            recorded = self.last_known_mode.is_some(),
+            "Created the file with its permission bits"
+        );
         let written = write(&mut file, bytes);
         drop(file);
         if let Err(e) = written {
             // The file at the path is the one this call created, holding part
-            // of the text at most: its time is the document's own, and the
-            // document's text is unsaved. A time that can't be read leaves no
-            // baseline.
-            self.last_known_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            // of the text at most: its time and bits are the document's own,
+            // and the document's text is unsaved. A time that can't be read
+            // leaves no baseline.
+            self.record_file_state(&path);
             self.last_self_write = Some(Instant::now());
             self.modified = true;
             self.external_change = None;
@@ -348,7 +395,7 @@ impl Document {
             .unwrap_or_else(|| "Untitled".to_string());
         self.modified = false;
         self.last_saved_at = Some(chrono::Local::now());
-        self.last_known_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        self.record_file_state(path);
         self.last_self_write = Some(Instant::now());
         for change in &mut self.line_changes {
             if *change == LineChangeState::Modified {
@@ -356,6 +403,15 @@ impl Document {
             }
         }
         self.answer_deleted_question();
+    }
+
+    /// Records the modification time and permission bits of the file at
+    /// `path` in [`Self::last_known_mtime`] and [`Self::last_known_mode`],
+    /// each `None` when it can't be read.
+    pub fn record_file_state(&mut self, path: &Path) {
+        let metadata = std::fs::metadata(path).ok();
+        self.last_known_mtime = metadata.as_ref().and_then(|m| m.modified().ok());
+        self.last_known_mode = metadata.as_ref().and_then(permission_bits);
     }
 
     /// Clears a pending Deleted question, which a write to the document's
@@ -393,7 +449,7 @@ impl Document {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".to_string());
         self.last_saved_at = Some(chrono::Local::now());
-        self.last_known_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        self.record_file_state(path);
         self.last_self_write = Some(Instant::now());
         self.answer_deleted_question();
 
@@ -442,7 +498,7 @@ impl Document {
         self.encoding = encoding;
         self.line_ending = line_ending;
         self.modified = false;
-        self.last_known_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        self.record_file_state(&path);
         self.sync_line_changes();
         self.bump_version();
 
@@ -1092,5 +1148,120 @@ mod tests {
         reopened.undo();
 
         assert_eq!(reopened.buffer.to_string(), "a\nb");
+    }
+
+    // ── permission bits recorded for Keep ──────────────────────────────
+
+    #[cfg(unix)]
+    mod recorded_permission_bits {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        use super::*;
+
+        fn mode_of(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+        }
+
+        fn set_mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        /// Writes "on disk" to `name` in `dir` and gives it exactly `mode`.
+        fn file_with_mode(dir: &Path, name: &str, mode: u32) -> std::path::PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, "on disk").unwrap();
+            set_mode(&path, mode);
+            path
+        }
+
+        #[test]
+        fn recreate_creates_the_file_as_a_create_with_the_recorded_bits_would() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = file_with_mode(dir.path(), "group.txt", 0o660);
+            let mut doc = Document::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let reference = dir.path().join("reference.txt");
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o660)
+                .open(&reference)
+                .unwrap();
+            let bytes = doc.encode_for_save().unwrap();
+
+            let outcome = doc.recreate(&bytes).unwrap();
+
+            assert_eq!(outcome, Recreate::Recreated);
+            assert_eq!(mode_of(&path), mode_of(&reference));
+        }
+
+        #[test]
+        fn recreate_after_a_failed_record_creates_an_owner_only_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = file_with_mode(dir.path(), "readable.txt", 0o644);
+            let mut doc = Document::open(&path).unwrap();
+            let never_written = dir.path().join("never-written.txt");
+            let version = doc.content_version;
+            doc.mark_saved(&never_written, version);
+            assert_eq!(doc.last_known_mode, None);
+            let bytes = doc.encode_for_save().unwrap();
+
+            let outcome = doc.recreate(&bytes).unwrap();
+
+            assert_eq!(outcome, Recreate::Recreated);
+            assert_eq!(mode_of(&never_written), 0o600);
+        }
+
+        #[test]
+        fn a_recorded_mode_keeps_only_the_permission_bits() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = file_with_mode(dir.path(), "set-id.txt", 0o4640);
+            let mut doc = Document::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let recorded = doc.last_known_mode;
+            let bytes = doc.encode_for_save().unwrap();
+
+            doc.recreate(&bytes).unwrap();
+
+            assert_eq!(recorded, Some(0o640));
+            assert_eq!(mode_of(&path) & 0o7000, 0);
+        }
+
+        #[test]
+        fn reload_records_the_files_permission_bits() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = file_with_mode(dir.path(), "reload.txt", 0o644);
+            let mut doc = Document::open(&path).unwrap();
+            set_mode(&path, 0o600);
+
+            doc.reload_from_disk(None).unwrap();
+
+            assert_eq!(doc.last_known_mode, Some(0o600));
+        }
+
+        #[test]
+        fn a_save_records_the_permission_bits_of_the_file_it_wrote() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = file_with_mode(dir.path(), "source.txt", 0o644);
+            let target = file_with_mode(dir.path(), "target.txt", 0o600);
+            let mut doc = Document::open(&source).unwrap();
+
+            doc.save_to(&target).unwrap();
+
+            assert_eq!(doc.last_known_mode, Some(0o600));
+        }
+
+        #[test]
+        fn mark_saved_records_the_permission_bits_of_the_saved_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = file_with_mode(dir.path(), "source.txt", 0o644);
+            let target = file_with_mode(dir.path(), "target.txt", 0o600);
+            let mut doc = Document::open(&source).unwrap();
+            let version = doc.content_version;
+
+            doc.mark_saved(&target, version);
+
+            assert_eq!(doc.last_known_mode, Some(0o600));
+        }
     }
 }

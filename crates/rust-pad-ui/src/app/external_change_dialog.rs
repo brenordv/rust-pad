@@ -35,13 +35,13 @@ impl App {
 
     /// Handles the "Keep My Version" action for a document with an external change.
     ///
-    /// Marks the document as modified and updates the mtime baseline so the
-    /// prompt doesn't recur.
+    /// Marks the document as modified and records the time and permission
+    /// bits of the file now on disk, so the prompt doesn't recur.
     pub(crate) fn dismiss_external_change(&mut self, idx: usize) {
         let doc = &mut self.tabs.documents[idx];
         doc.modified = true;
-        if let Some(path) = &doc.file_path {
-            doc.last_known_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let Some(path) = doc.file_path.clone() {
+            doc.record_file_state(&path);
         }
         doc.external_change = None;
     }
@@ -51,8 +51,8 @@ impl App {
     /// prompt, in `deleted_files`.
     ///
     /// Processes one document at a time. On "Reload", reloads from disk.
-    /// On "Keep My Version", marks the document as modified and updates
-    /// the mtime baseline so the prompt doesn't recur.
+    /// On "Keep My Version", marks the document as modified and records the
+    /// file's time and permission bits so the prompt doesn't recur.
     pub(crate) fn show_external_change_dialog(&mut self, ctx: &egui::Context) {
         let Some(idx) = self.pending_external_change_idx() else {
             return;
@@ -209,5 +209,25 @@ mod tests {
         // Mtime should be updated to the new file's mtime
         let new_mtime = app.tabs.documents[idx].last_known_mtime;
         assert_ne!(old_mtime, new_mtime);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_my_version_records_the_permission_bits_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut app = test_app();
+        app.tabs.open_file(&file).unwrap();
+        let idx = app.tabs.active;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        app.tabs.documents[idx].external_change = Some(ExternalChange::Modified);
+
+        app.dismiss_external_change(idx);
+
+        assert_eq!(app.tabs.documents[idx].last_known_mode, Some(0o600));
     }
 }

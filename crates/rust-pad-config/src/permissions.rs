@@ -1,13 +1,34 @@
-/// Cross-platform file and directory permission helpers.
-///
-/// On Unix, restricts access to the owning user only (0700 for directories,
-/// 0600 for files). On Windows, this is a no-op: NTFS user profile
-/// directories already have user-scoped ACLs by default.
-///
-/// All functions log a warning on failure but never return an error,
-/// so the application can continue even on filesystems that don't
-/// support permission changes (e.g. FAT32, network mounts).
+//! Cross-platform file and directory permission helpers.
+//!
+//! On Unix, restricts access to the owning user only (0700 for directories,
+//! 0600 for files). On Windows, this is a no-op: NTFS user profile
+//! directories already have user-scoped ACLs by default.
+//!
+//! The permission setters log a warning on failure but never return an
+//! error, so the application can continue even on filesystems that don't
+//! support permission changes (e.g. FAT32, network mounts).
+
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::Path;
+
+/// Opens `path` for reading and writing, creating it owner-only (0600 on
+/// Unix) when it is missing. A file already there keeps its mode and
+/// content.
+///
+/// # Errors
+///
+/// Returns the error from opening or creating the file.
+pub(crate) fn open_owner_only(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
 
 /// Sets directory permissions to owner-only (0700 on Unix).
 ///

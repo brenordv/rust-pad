@@ -2,7 +2,7 @@
 //! file system refuses the full flush macOS asks for, and which fails the
 //! open of a file the file system can't lock at all.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::ops::Bound;
 use std::path::Path;
@@ -17,8 +17,10 @@ use crate::file_sync::sync_to_disk;
 const NO_FILE_LOCKS: &str =
     "the file system can't lock the database file, so it isn't opened without a lock";
 
-/// Opens (or creates) the redb database at `path` with the file options
-/// [`Database::create`] uses, stored through a [`SyncFallbackBackend`].
+/// Opens (or creates) the redb database at `path`, stored through a
+/// [`SyncFallbackBackend`] over the file opened as
+/// [`open_owner_only`](crate::permissions::open_owner_only) does: a
+/// missing file is created owner-only (0600) on Unix.
 ///
 /// # Errors
 ///
@@ -27,12 +29,7 @@ const NO_FILE_LOCKS: &str =
 /// including [`DatabaseError::DatabaseAlreadyOpen`] while another handle
 /// holds the file.
 pub(crate) fn create_with_sync_fallback(path: &Path) -> Result<Database, DatabaseError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let file = crate::permissions::open_owner_only(path)?;
     let sync_handle = file.try_clone()?;
     let name = path
         .file_name()
@@ -186,6 +183,20 @@ mod tests {
         let second = create_with_sync_fallback(&path);
 
         assert!(matches!(second, Err(DatabaseError::DatabaseAlreadyOpen)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_with_sync_fallback_creates_an_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.redb");
+
+        let _db = create_with_sync_fallback(&path).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

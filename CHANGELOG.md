@@ -43,7 +43,14 @@
   it can open while you type. Help > Problems records when the file goes missing and when it comes back; a file that
   comes back with another time than rust-pad recorded gets the File Changed on Disk question instead. Live-monitored
   tabs aren't asked. Deleting an open file or folder from the workspace sidebar now closes its tabs, and the sidebar
-  Delete is refused while one of those tabs has unsaved changes or another prompt is open.
+  Delete is refused while one of those tabs has unsaved changes or another prompt is open. On Linux and macOS, Keep
+  gives the new file the permissions rust-pad last saw on the deleted one (when it opened, reloaded or saved it, or
+  you chose Keep My Version), less what the umask removes, or makes it readable only by you when none are on record.
+- **The files behind unsaved tabs and Help > Problems are private from the start.** On Linux and macOS, the files that
+  keep unsaved tabs, Help > Problems, saved workspaces, and each file's scroll and cursor position were created
+  readable by other accounts and made private a moment later. In a folder other accounts can open, such as the folder
+  of a `--portable` copy, another account could open one in that moment and keep reading what rust-pad wrote to it
+  afterwards. They are now created private.
 - **The open workspace comes back after a restart or shutdown.** Settings, including whether the workspace sidebar
   was open, were saved only when rust-pad closed normally, so after Windows restarted or shut down with rust-pad
   still open, the next start didn't reopen the workspace, and other settings changed since the last normal close

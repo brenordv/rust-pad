@@ -678,14 +678,7 @@ impl AppConfig {
     /// owner-only on Unix when missing), blocking until it is free. The lock
     /// is held until the returned handle is dropped.
     fn lock_settings(path: &Path) -> io::Result<File> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(lock_path(path))?;
+        let file = crate::permissions::open_owner_only(&lock_path(path))?;
         file.lock()?;
         Ok(file)
     }

@@ -171,6 +171,11 @@ pub struct Document {
     pub live_monitoring: bool,
     /// Last known file modification time, for change detection.
     pub last_known_mtime: Option<std::time::SystemTime>,
+    /// Permission bits (the Unix mode's `0o777` part) of the file at
+    /// `file_path`, as last recorded by [`Document::record_file_state`];
+    /// `None` when they couldn't be read, and always on Windows, which keeps
+    /// no such bits.
+    pub last_known_mode: Option<u32>,
     /// Monotonic instant of the app's own most recent write to this file.
     ///
     /// Set when a save is dispatched and again when it is acknowledged. The
@@ -269,6 +274,7 @@ impl Document {
             last_saved_at: None,
             live_monitoring: false,
             last_known_mtime: None,
+            last_known_mode: None,
             last_self_write: None,
             external_change: None,
             content_version: 0,
