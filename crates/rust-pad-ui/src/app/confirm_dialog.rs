@@ -1,11 +1,12 @@
-//! Shared keyboard-navigable choice row for the confirm dialogs.
+//! Shared choice rows for the confirm dialogs.
 //!
 //! Both the "unsaved changes" close dialog and the reload dialog present a row
 //! of mutually exclusive choices. This module renders those choices as a
 //! non-focusable row driven entirely by an external focus index: arrow keys
 //! move the highlight and Space/Enter activate it, without egui's built-in
 //! widget focus and Space/Enter activation running in parallel with the custom
-//! model.
+//! model. The same buttons are also available as a row that answers clicks
+//! only, for a prompt that must not take keys meant for something else.
 
 use eframe::egui;
 use egui::{FontId, Key, Sense, Stroke, StrokeKind};
@@ -87,15 +88,28 @@ pub(crate) fn render_choice_row(
         i.consume_key(egui::Modifiers::NONE, Key::Enter)
             || i.consume_key(egui::Modifiers::NONE, Key::Space)
     });
-    let mut activated = if activate_focused { Some(*focus) } else { None };
+    let clicked = render_choice_buttons(ui, labels, *focus, chrome_theme);
+    clicked.or(activate_focused.then_some(*focus))
+}
 
+/// Renders a row of mutually exclusive choices that answers clicks only:
+/// the same non-focusable buttons as [`render_choice_row`], with the one at
+/// `highlighted` drawn as the highlighted choice, and no key handling.
+/// Returns the clicked index, if any.
+pub(crate) fn render_choice_buttons(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    highlighted: usize,
+    chrome_theme: &ChromeTheme,
+) -> Option<usize> {
+    let mut activated = None;
     let font = FontId::proportional(13.0);
     let text_color = ui.visuals().text_color();
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         for (idx, label) in labels.iter().enumerate() {
-            let focused = idx == *focus;
+            let focused = idx == highlighted;
             let label_color = if focused {
                 chrome_theme.on_accent
             } else {
@@ -144,6 +158,7 @@ pub(crate) fn render_choice_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     #[test]
     fn step_choice_clamps_without_wrap() {
@@ -183,7 +198,7 @@ mod tests {
         };
         let theme = ChromeTheme::default();
         let mut out = None;
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(ctx, raw, |ui| {
             out = render_choice_row(ui, labels, focus, &theme);
         });
         out

@@ -34,12 +34,11 @@ impl App {
         let mut folders_to_add = Vec::new();
 
         for file in &dropped {
-            if let Some(path) = &file.path {
-                if path.is_dir() {
-                    folders_to_add.push(path.clone());
-                } else {
-                    self.open_file_path(path);
-                }
+            let path = file.path();
+            if path.is_dir() {
+                folders_to_add.push(path.to_path_buf());
+            } else {
+                self.open_file_path(path);
             }
         }
 
@@ -90,7 +89,29 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::run_headless;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
     use super::super::tests::app_with_workspace;
+
+    /// A dropped item that is only a path, the shape a native drop has.
+    #[derive(Debug)]
+    struct PathDrop(PathBuf);
+
+    impl egui::DroppedFile for PathDrop {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    fn dropped(path: &Path) -> egui::DroppedFileHandle {
+        Arc::new(PathDrop(path.to_path_buf()))
+    }
 
     #[test]
     fn test_add_dropped_folder_with_active_workspace() {
@@ -165,13 +186,10 @@ mod tests {
 
         let ctx = egui::Context::default();
         let raw = egui::RawInput {
-            dropped_files: vec![egui::DroppedFile {
-                path: Some(folder.path().to_path_buf()),
-                ..Default::default()
-            }],
+            dropped_files: vec![dropped(folder.path())],
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw, |ui| app.handle_dropped_items(ui.ctx()));
+        run_headless(&ctx, raw, |ui| app.handle_dropped_items(ui.ctx()));
 
         assert_eq!(
             app.workspace_sidebar.tree.len(),
@@ -192,13 +210,10 @@ mod tests {
 
         let ctx = egui::Context::default();
         let raw = egui::RawInput {
-            dropped_files: vec![egui::DroppedFile {
-                path: Some(folder.path().to_path_buf()),
-                ..Default::default()
-            }],
+            dropped_files: vec![dropped(folder.path())],
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw, |ui| app.handle_dropped_items(ui.ctx()));
+        run_headless(&ctx, raw, |ui| app.handle_dropped_items(ui.ctx()));
 
         assert!(
             app.workspace_sidebar.tree.is_empty(),

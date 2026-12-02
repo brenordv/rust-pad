@@ -1,5 +1,205 @@
 # Changelog
 
+## [3.3.0]
+
+### Added
+- **Clickable links.** With Settings → Editor → "Clickable links" turned on, every `http://` and `https://` link
+  in the editor is underlined in the theme's link color, and Ctrl+Click (Cmd+Click on macOS) opens it in the
+  system's default app for it. It is off by default. A plain click, or a Ctrl+Click that isn't on a link, still
+  places the caret. A link that isn't a valid web address, a link whose text also names a file or folder on this
+  computer, and a link the system can't open are reported in Help → Problems instead of being opened. While
+  Go to Line, Help → Problems, About, a prompt such as Unsaved Changes, or a name field in the workspace sidebar is
+  open, links aren't underlined, and a Ctrl+Click on one only places the caret. While Settings is open, links stay
+  underlined, so turning Clickable links on or off there shows the change right away, but a Ctrl+Click on one only
+  places the caret.
+- **Open Link and Copy Link in the editor's right-click menu.** While Clickable links is on, a right-click on a
+  link adds both entries at the top of the menu. Open Link refuses the same links Ctrl+Click refuses, Copy Link
+  copies the link exactly as the document has it, and a copy that fails is reported in Help → Problems.
+- **Pointing-hand cursor over links.** While Clickable links is on, holding Ctrl (Cmd on macOS) over a link shows
+  the pointing hand, so you can see where a Ctrl+Click opens a link.
+- **Alt+Click adds a cursor.** Alt+Click (Option+Click on macOS) in the editor adds a cursor at the click and keeps
+  the cursors already there, whether Clickable links is on or off. On Linux, a desktop that moves windows with Alt
+  and the mouse can take the click first.
+- **Theme link color.** A theme can set the clickable-link underline color with an optional `link_color` in its
+  `editor` block. A theme without it keeps the derived color: its `accent_color` when it has a `chrome` block,
+  `#4285F4` otherwise.
+- **Optional single instance.** With Settings → General → "Open files from new launches in this window" turned
+  on, launching rust-pad again (`rust-pad notes.txt`, `--new-file "text"`, or "Open with" in the file manager)
+  opens the files in the running window, brings it forward, and opens no second window. It is off by default
+  and works only with the standard data folder, not with `--portable`. See the README for its limits.
+- **A warning when the portable folder isn't private.** On Linux and macOS, when a `--portable` copy of rust-pad sits
+  in a folder other accounts on the computer can write to (one anyone can write to, or a shared group folder with the
+  sticky bit), every launch records a warning in Help → Problems. The warning names the folder, where portable mode
+  keeps the settings, unsaved tabs and undo history. Those accounts could read or change them through files they put
+  there first. Windows is not checked.
+
+### Fixed
+- **A file deleted on disk no longer comes back on its own.** Auto-save wrote a tab over its path at every interval, so
+  a file deleted, moved or renamed outside rust-pad while its tab was open came back again and again. Auto-save now
+  writes only into a file that is still there. When an open file's path stays empty for 3 seconds, the File Not Found on
+  Disk prompt asks about that tab: Keep writes the tab's text back as a new file, but never over a file that came back,
+  through a link, or into a folder that is gone, and Discard closes the tab, asking first when it has unsaved changes.
+  From the keyboard, Ctrl+S (Cmd+S on macOS) keeps it and Ctrl+W discards it; other keys don't answer the prompt, since
+  it can open while you type. Help > Problems records when the file goes missing and when it comes back; a file that
+  comes back with another time than rust-pad recorded gets the File Changed on Disk question instead. Live-monitored
+  tabs aren't asked. Deleting an open file or folder from the workspace sidebar now closes its tabs, and the sidebar
+  Delete is refused while one of those tabs has unsaved changes or another prompt is open. On Linux and macOS, Keep
+  gives the new file the permissions rust-pad last saw on the deleted one (when it opened, reloaded or saved it, or
+  you chose Keep My Version), less what the umask removes, or makes it readable only by you when none are on record.
+- **Typing can no longer answer the File Changed on Disk prompt.** The prompt opens on its own when another program
+  changes an open file, and from the keyboard a Tab or Shift+Tab could reach its Reload button, so the next Space or
+  Enter reloaded the tab and lost its unsaved changes. Its buttons now take clicks only, like the File Not Found on
+  Disk prompt's. From the keyboard, Ctrl+S (Cmd+S on macOS) keeps your version and saves it, which now also closes the
+  question and adds a Help > Problems entry (before, the save went through and the question stayed open), and Ctrl+W
+  closes the tab, asking first when it has unsaved changes.
+- **The files behind unsaved tabs and Help > Problems are private from the start.** On Linux and macOS, the files that
+  keep unsaved tabs, Help > Problems, saved workspaces, and each file's scroll and cursor position were created
+  readable by other accounts and made private a moment later. In a folder other accounts can open, such as the folder
+  of a `--portable` copy, another account could open one in that moment and keep reading what rust-pad wrote to it
+  afterwards. They are now created private.
+- **The open workspace comes back after a restart or shutdown.** Settings, including whether the workspace sidebar
+  was open, were saved only when rust-pad closed normally, so after Windows restarted or shut down with rust-pad
+  still open, the next start didn't reopen the workspace, and other settings changed since the last normal close
+  were lost too. Settings are now also saved within 30 seconds of a change. Each window saves only the settings it
+  changed, so a second rust-pad window (one opened from Explorer while single instance is off) no longer turns the
+  first window's open workspace or the single-instance setting back when it saves or closes.
+- **Settings file safety.** A settings file that stops parsing while rust-pad runs is moved to a `.bak` backup at the
+  next settings save and reported in Help > Problems. One that can't be read at startup is left as it is instead of
+  being moved aside, and that session doesn't save settings over it. Settings are synced to disk before they replace
+  the file, so a power cut just after a save no longer leaves an empty settings file, and a window starting while
+  another one saves no longer overwrites that save with defaults. On macOS, settings kept on a network share whose
+  file system can't do the full flush macOS offers (an SMB share) get a normal flush instead, so saving them there
+  still works.
+- **Unsaved tabs, undo history and Help > Problems work from an SMB share on macOS.** With rust-pad's data on an SMB
+  share (a `--portable` copy kept on a network drive, for example), the stores that keep unsaved tabs, undo history,
+  Help > Problems, saved workspaces, and each file's scroll and cursor position couldn't open, because the share
+  refuses the full flush macOS asks for. Unsaved tabs weren't kept across restarts, and Help > Problems recorded
+  nothing. Those stores now get a normal flush on such a share, as the settings file does.
+- **The session autosave keeps running while rust-pad is minimized.** The 30-second session autosave of unsaved tabs,
+  settings, cursor positions and undo history paused while the window was minimized, so a change made just before
+  minimizing was lost if Windows restarted or rust-pad was killed before the window was restored. It now runs while
+  minimized too, except on Wayland, where a minimized window isn't woken. Auto-save of opened files (Settings >
+  Auto-Save) now also runs while rust-pad is minimized, and it no longer writes over a file another program changed:
+  it waits until you answer the File Changed on Disk question, also while the window is open. Until then that tab's
+  changes are kept only in the open tab.
+- **A failing undo-history save or auto-save is reported once.** Help > Problems got a new entry every 30 seconds,
+  or at every auto-save interval, for as long as saving a tab's undo history or auto-saving its file kept failing,
+  also while rust-pad was minimized. It now gets one entry when the failure starts and, when a later try works, one
+  saying so.
+- **Replace and Replace All now count as edits.** A Replace that landed while a save was in progress could mark the
+  tab as saved without the replacement, so closing it asked nothing and the change was lost. Replace All in an
+  untitled tab also wasn't picked up by the session autosave until the next keystroke.
+- **Replace and Replace All work on the text as it is now.** They reused the match positions from the last search,
+  so after typing in the document, or switching tabs, they could overwrite the wrong text. They search again first.
+  Replace replaces the selected match, or the first match after the caret, scrolls to it, and the next Replace
+  continues after the text it inserted instead of going back to the first match. An invalid regex now reports its
+  error instead of replacing the previous search's matches, and Replace All across all tabs shows that error instead
+  of "Replaced 0 occurrences".
+- **Replace and Replace All can be undone.** Each Replace, and each tab's part of a Replace All, is one Ctrl+Z step
+  that brings back the text from before it. Before, Replace recorded no undo step, so Ctrl+Z after one changed text
+  at positions the Replace had moved.
+- **Replace and Replace All leave one cursor.** With more than one cursor, the extra cursors stayed at their old line
+  and column after a Replace or Replace All, so they could end up inside other text or past the end of a shortened
+  line, and typing went there. A Replace or Replace All now keeps only the main cursor. When it changed the text,
+  Ctrl+Z brings back the text and the cursors.
+- **Shift+Tab with no selection can be undone.** Removing the indent from the caret's line is now one Ctrl+Z step
+  and counts as an edit. Before, it recorded no undo step, so a later Ctrl+Z could change the wrong text, and a
+  Replace right after it could use match positions from before the indent was removed.
+- **Clicks and the caret line up with the text on long lines.** The editor measured its character cell a little off
+  (its width was rounded to 1/32 of a point), so on lines longer than a few hundred characters a click could
+  land one character away and the caret could sit beside its character; at column 1000 the caret was about 6
+  pixels off.
+- **The caret, clicks and selection line up with emoji and accented letters.** On a line holding an emoji (drawn
+  wider than one character) or a letter with a separate combining accent, the caret, a click, the selection, the
+  highlights for the selected word and the matching bracket, the special-character dots, and the link underline and
+  Ctrl+Click were placed on a fixed character grid and drifted from the text, by most of a character per emoji. They
+  now follow the drawn characters, and horizontal scrolling reaches the end of such a line.
+- **Word wrap no longer hides the last character of a line one character longer than a multiple of the row width.**
+  On such a line, followed by another, the last character was not drawn, nor the end-of-line marker that Show Special
+  Characters adds, and a click where they belonged landed on the next line. The character now starts a row of its
+  own.
+- **Word wrap breaks each row where its text reaches the right edge.** Rows were cut after a fixed number of
+  characters, so a row of emoji, fullwidth letters or other characters drawn wider than one character ran past the
+  right edge, out of sight. With Show Special Characters on, a row holding NBSP, ZWSP, ZWNJ or ZWJ badges did the
+  same. A row now holds as many characters as fit as they are drawn, and the caret, clicks, Up/Down and links follow
+  the new rows. Rows of plain ASCII text break where they did before.
+- **Renaming a file in the workspace sidebar no longer leaves a copy under the old name.** If the file was open
+  in a tab, the tab kept pointing at the old name, so the next save (or auto-save) wrote the old file back next
+  to the renamed one. Open tabs now follow a sidebar rename, including files inside a renamed folder, and the tab
+  title shows the new name. Renaming onto the name of a tab whose file was deleted from disk is refused until
+  that tab is closed, so two tabs can't end up saving to the same file.
+- **The workspace sidebar can rename a file by changing only its case.** On Windows and macOS, renaming
+  `notes.md` to `Notes.md` was refused as "already exists". It now works when the filesystem confirms both names
+  reach the same file; a rename onto a different file is still refused. Recent Files also follows a sidebar
+  rename instead of keeping the old path.
+- **Names containing `:` or ending in `.` or a space are refused in the workspace sidebar on every platform.**
+  Windows reads `notes:v2` as a hidden stream of `notes` and drops a trailing dot or space, so `Notes.md.` would
+  name `Notes.md`. Such names are now rejected on Linux and macOS too, so a shared workspace stays usable on
+  Windows.
+- **Undo no longer applies edits that belong to a different version of a file.** The undo history rust-pad keeps
+  between sessions was matched to files by path alone, so `Ctrl+Z` could insert or delete text that was never in
+  the file on screen. That happened after renaming a file (or using Save As) and then creating a new file under the
+  old name, after a file changed outside rust-pad between sessions, after undoing an edit and restarting, and after
+  Reload from Disk. Saved undo history now loads only for the exact text it was recorded against, and Reload from
+  Disk clears undo and redo. Undo history saved by earlier versions can't be checked, so it is discarded the first
+  time each file is opened.
+- **Saved undo history no longer depends on the Rust toolchain's internal hasher.** Each file's history was stored
+  under a key from Rust's `DefaultHasher`, whose output may change between Rust releases, so a rebuilt rust-pad
+  could stop finding a file's history. The key is now a fixed FNV-1a hash of the file's path.
+- **The workspace sidebar catches up when the file watcher misses changes.** When the operating system drops file
+  events, for example while a large batch of files changes at once, the watcher now says so and the sidebar reloads
+  every folder from disk, keeping expanded folders open. Before, that signal was ignored on Linux and never sent on
+  Windows, so the tree there could stay out of date until you used Reload from Disk. The sidebar also reloads from
+  disk when more than 1,000 file changes arrive at once, instead of skipping the changes past the first 1,000.
+- **Help > Problems no longer overwrites older entries when the problem log can't be read at startup.** A failed
+  read restarted the entry numbering at 1, so each new problem replaced an old one. The problem log now stays off
+  for that session instead, and the Problems icon in the activity bar is dimmed while the log can't be read.
+- **Workspace changes that can't be saved are no longer shown as saved.** When the workspace database couldn't be
+  read, adding or removing a folder or renaming the workspace changed the sidebar but saved nothing, so the change
+  was gone after a restart. These changes now show only once saved; otherwise the sidebar stays as it was and Help >
+  Problems says why. When a renamed folder is a workspace root and its new path can't be saved, Help > Problems says
+  so.
+- **Help > Problems says when it can't read the problem log** instead of "No problems recorded." The Help menu entry
+  now shows when the problem log is unavailable, as the activity-bar icon does, and both show it as soon as a new
+  problem couldn't be saved to the log.
+- **Closing rust-pad asks before it drops unsaved changes.** Closing the window (its close button, Alt+F4, File >
+  Exit or the taskbar, also while minimized) dropped unsaved edits to an opened file without a word: the next start
+  reopened the file from disk, and its undo history didn't carry over. Unsaved new tabs went the same way when Restore
+  Files on Startup was off, when they were over the session size limit, or in a window that can't keep its tabs.
+  rust-pad now asks Save & Close, Discard or Cancel for each such tab before the window closes. Quitting from the macOS
+  app menu (Cmd+Q) or the Dock, logging off and shutting down still close without asking; when rust-pad gets to
+  finish, Help > Problems lists the tabs whose changes weren't kept.
+- **Logs go to stderr, as CONTRIBUTING describes.** They went to stdout, so the capture commands in CONTRIBUTING
+  saved nothing. Workspace log lines now also include the underlying cause of an error, not only its outer
+  message.
+- **Save & Close keeps the tab when the save fails.** Choosing Save & Close in the Unsaved Changes prompt closed
+  the tab even when the file couldn't be written (a read-only or locked file, a full disk, or a character the file's
+  encoding can't hold), so the changes were lost without a message. The tab now stays open with its changes, the
+  reason appears in Help > Problems, and Close All stops at that tab.
+- **Close All no longer comes back after its prompt was interrupted.** When another dialog (a file too large to
+  open, a file that couldn't be opened, a failed print) replaced a Close All prompt, closing a single tab later with
+  Save & Close or Discard went on to prompt for every other modified tab. Close All now ends when its prompt is
+  replaced. Closing a different modified tab while Close All is asking about one also ends Close All now; before,
+  answering that tab's prompt went back to Close All.
+- **Help > Problems says when the sidebar can't watch a folder for changes.** A folder the file watcher couldn't
+  watch stopped refreshing without any sign in the app. The entry names the folder and, when the system's
+  file-watch limit is the cause, says so (on Linux, `fs.inotify.max_user_watches`).
+
+### Updated
+- Bumped `egui`, `eframe` and `egui_kittest` from `0.34.3` to `0.36.2`. egui now shapes text with the font's
+  ligatures turned on, so the editor's bundled JetBrains Mono draws `!=`, `->`, `=>`, `==`, `<=`, `>=` and `::` as
+  joined glyphs. Each character still takes its own column, so the caret and selections line up as before.
+- Bumped `egui-phosphor` from `0.12.0` to `0.14.0`.
+- Bumped `redb` from `4.2.0` to `5.0.0`. Existing databases open unchanged. On Linux, don't run rust-pad 3.2.3 or
+  earlier while this version is open: the database lock changed, and an older rust-pad can't see this version's
+  lock, so both would write the same files.
+- Bumped `notify` from `8.2.0` to `9.0.0` and `notify-debouncer-mini` from `0.7.0` to `0.8.0`.
+- Bumped `rfd` from `0.17.2` to `0.18.0`, `opener` from `0.8.5` to `0.9.0` and `dirs` from `6.0.0` to `7.0.0`.
+- Bumped `anyhow`, `arboard`, `clap`, `encoding_rs`, `libc`, `regex`, `serde_json`, `trash`, `uuid` and
+  `winresource` to their latest releases, and refreshed the rest of the lockfile. That moves `quick-xml` (Linux only)
+  from `0.38.4` to `0.41.0`, which fixes RUSTSEC-2026-0194 and RUSTSEC-2026-0195.
+- The pinned Rust toolchain moved from `1.93.1` to `1.99.1`. egui 0.36 needs Rust 1.95 or newer.
+
 ## [3.2.3]
 
 ### Fixed
@@ -11,7 +211,7 @@
 
 ### Updated
 - Bumped `dark-light` from `2.0.0` to `3.0.0`.
-- Bumped `redb` from `4.2.0` to `4.3.0`.
+- Bumped `redb` from `4.1.0` to `4.2.0`.
 
 ## [3.2.2]
 - Forgot to bump the version in the previous release. So this is literally just a version bump. Sorry about that.

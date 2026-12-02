@@ -516,6 +516,7 @@ pub fn focus_ring(painter: &Painter, rect: Rect, chrome_theme: &ChromeTheme, met
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     fn test_painter(ctx: &egui::Context) -> Painter {
         Painter::new(
@@ -528,7 +529,7 @@ mod tests {
     fn run_with_painter(f: impl FnOnce(&Painter)) {
         let ctx = egui::Context::default();
         let mut f = Some(f);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ctx| {
+        run_headless(&ctx, egui::RawInput::default(), |ctx| {
             let painter = test_painter(ctx);
             if let Some(f) = f.take() {
                 f(&painter);
@@ -594,7 +595,7 @@ mod tests {
     fn use_input_fill_sets_text_edit_bg_to_input_bg() {
         let chrome = ChromeTheme::from_definition(&rust_pad_config::theme::aurora_light()).0;
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        run_headless(&ctx, egui::RawInput::default(), |ui| {
             use_input_fill(ui, &chrome);
             assert_eq!(ui.visuals().text_edit_bg_color, Some(chrome.input_bg));
         });
@@ -627,6 +628,7 @@ mod tests {
             .shapes
             .iter()
             .any(|cs| matches!(&cs.shape, Shape::Rect(r) if r.fill == chrome.input_bg));
+        output.drop_without_applying_deltas();
         assert!(
             has_input_well,
             "the text edit should be filled with the recessed input_bg"
@@ -668,7 +670,7 @@ mod tests {
             let chrome_theme = ChromeTheme::default();
             let metrics = Metrics::for_style(style);
             let mut open = true;
-            let _ = ctx.run_ui(screen_input(), |ui| {
+            run_headless(&ctx, screen_input(), |ui| {
                 let result = show_dialog(
                     ui.ctx(),
                     "Test Dialog",
@@ -691,7 +693,7 @@ mod tests {
         let chrome_theme = ChromeTheme::default();
         let metrics = Metrics::default();
         let mut open = false;
-        let _ = ctx.run_ui(screen_input(), |ui| {
+        run_headless(&ctx, screen_input(), |ui| {
             let result = show_dialog(
                 ui.ctx(),
                 "Test Dialog",
@@ -703,6 +705,12 @@ mod tests {
             );
             assert_eq!(result, None);
         });
+    }
+
+    /// The area id `egui::Window::new(title)` gives its window.
+    fn window_area_id(title: &str) -> egui::Id {
+        use egui::IntoAtoms as _;
+        egui::Id::new(title.into_atoms().text())
     }
 
     /// Centered dialogs must open at the screen center WITHOUT egui's
@@ -720,7 +728,7 @@ mod tests {
             // First show is an invisible sizing pass; run a few frames so
             // the stored area rect reflects the real size.
             for _ in 0..3 {
-                let _ = ctx.run_ui(screen_input(), |ui| {
+                run_headless(&ctx, screen_input(), |ui| {
                     let _ = show_dialog(
                         ui.ctx(),
                         "Centered Dialog",
@@ -738,7 +746,7 @@ mod tests {
                 });
             }
             let rect = ctx
-                .memory(|m| m.area_rect(egui::Id::new("Centered Dialog")))
+                .memory(|m| m.area_rect(window_area_id("Centered Dialog")))
                 .expect("centered dialog area should exist");
             let center = rect.center();
             assert!(
@@ -753,7 +761,7 @@ mod tests {
         let ctx = egui::Context::default();
         register_semibold_alias(&ctx);
         let chrome_theme = ChromeTheme::default();
-        let _ = ctx.run_ui(screen_input(), |ui| {
+        run_headless(&ctx, screen_input(), |ui| {
             let primary = primary_button(ui, &chrome_theme, "OK");
             assert!(!primary.clicked());
             let secondary = secondary_button(ui, &chrome_theme, "Cancel");
@@ -767,7 +775,7 @@ mod tests {
     #[test]
     fn stable_hover_geometry_pins_then_restores() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(screen_input(), |ui| {
+        run_headless(&ctx, screen_input(), |ui| {
             ui.visuals_mut().widgets.inactive.bg_stroke.width = 0.0;
             ui.visuals_mut().widgets.hovered.bg_stroke.width = 1.0;
             ui.visuals_mut().widgets.active.bg_stroke.width = 1.0;
@@ -805,7 +813,7 @@ mod tests {
 
         // Warm-up frame to learn the button's placement.
         let mut center = Pos2::ZERO;
-        let _ = ctx.run_ui(screen_input(), |ui| {
+        run_headless(&ctx, screen_input(), |ui| {
             center = secondary_button(ui, &chrome_theme, "Sample").rect.center();
         });
 
@@ -813,7 +821,7 @@ mod tests {
             let mut raw = screen_input();
             raw.events.push(egui::Event::PointerMoved(pointer));
             let mut out = (0.0, false);
-            let _ = ctx.run_ui(raw, |ui| {
+            run_headless(&ctx, raw, |ui| {
                 let r = secondary_button(ui, &chrome_theme, "Sample");
                 out = (r.rect.width(), r.hovered());
             });
@@ -857,7 +865,7 @@ mod tests {
     #[test]
     fn header_band_centers_children_vertically() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(screen_input(), |ui| {
+        run_headless(&ctx, screen_input(), |ui| {
             let band_height = 36.0;
             let inner = header_band(ui, band_height, |ui| {
                 ui.label("Title");

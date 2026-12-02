@@ -338,10 +338,14 @@ impl App {
                 self.show_pane_tab_bar(ui, pane);
 
                 let response;
+                let activated_link;
+                let right_clicked_link;
+                let shown_doc_id;
                 #[cfg(test)]
                 let vscroll_track;
                 {
                     let doc = self.tabs.pane_active_doc_mut(pane);
+                    shown_doc_id = doc.id;
                     let mut editor = EditorWidget::new(
                         doc,
                         &self.theme_ctrl.theme,
@@ -350,12 +354,16 @@ impl App {
                     editor.word_wrap = self.word_wrap;
                     editor.show_special_chars = self.show_special_chars;
                     editor.show_line_numbers = self.show_line_numbers;
+                    editor.clickable_links = self.clickable_links;
                     editor.dialog_open = dialog_open;
                     editor.modal_dialog_open = modal_dialog_open;
+                    editor.underline_links_under_modal = self.settings_open;
                     editor.auto_focus = focused && !sidebar_kbd_active;
                     editor.max_zoom_level = self.theme_ctrl.max_zoom_level;
                     editor.bookmarks = Some(&self.bookmarks);
                     response = editor.show(ui);
+                    activated_link = editor.activated_link.take();
+                    right_clicked_link = editor.right_clicked_link.take();
                     #[cfg(test)]
                     {
                         vscroll_track = editor.test_vscroll_track;
@@ -366,10 +374,16 @@ impl App {
                     self.test_pane_probe
                         .push((pane, pane_rect, response.rect, vscroll_track));
                 }
+                if let Some(url) = activated_link {
+                    self.open_editor_link(&url);
+                }
                 self.editor_kbd_focus |= response.has_focus();
                 self.reclaim_kbd_on_editor_click(&response);
+                if response.secondary_clicked() {
+                    self.context_menu_link = right_clicked_link.map(|link| (shown_doc_id, link));
+                }
                 response.context_menu(|ui| {
-                    self.show_editor_context_menu(ui);
+                    self.show_editor_context_menu(ui, modal_dialog_open, shown_doc_id);
                 });
 
                 // Focused-pane indicator: 1px accent border around the pane.
@@ -425,6 +439,7 @@ fn split_rects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
     use egui::pos2;
 
     #[test]
@@ -668,7 +683,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            run_headless(&ctx, raw, |ui| {
                 app.render_split_panes(ui, false, false);
             });
         }
@@ -748,7 +763,7 @@ mod tests {
                     )),
                     ..Default::default()
                 };
-                let _ = ctx.run_ui(raw, |ui| {
+                run_headless(&ctx, raw, |ui| {
                     app.render_split_panes(ui, false, false);
                 });
             }
@@ -814,7 +829,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            run_headless(&ctx, raw, |ui| {
                 app.render_split_panes(ui, false, false);
             });
         }
@@ -874,7 +889,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            run_headless(&ctx, raw, |ui| {
                 app.render_split_panes(ui, false, false);
             });
         };

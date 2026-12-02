@@ -13,4 +13,5 @@ tracing.workspace = true
 rust-pad-config.workspace = true
 
 [dev-dependencies]
+rust-pad-config = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

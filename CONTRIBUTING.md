@@ -25,7 +25,7 @@ tooling, and workflow you need to get started.
 ## Getting Started
 
 1. Fork the repository and clone your fork.
-2. The project uses a pinned Rust toolchain (`rust-toolchain.toml` specifies the exact version).
+2. The project uses a pinned Rust toolchain (`rust-toolchain.toml` names the release to build with).
    Running any `cargo` command will automatically install the correct toolchain if you have
    `rustup` installed.
 3. Build and test the full workspace:

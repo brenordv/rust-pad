@@ -3,9 +3,11 @@
 //! Renders invisible characters (NBSP, ZWSP, ZWNJ, ZWJ), whitespace indicators
 //! (space dots, tab arrows), and line ending badges (LF, CR, CRLF) as overlays.
 
+use egui::text::ByteIndex;
 use egui::{Color32, FontId, Pos2, Rect, Vec2};
 use rust_pad_core::encoding::LineEnding;
 
+use super::row_geometry::{RowX, BADGE_CHAR_FACTOR};
 use super::widget::EditorWidget;
 use crate::app::resolved_theme::EolMarkerStyle;
 
@@ -94,24 +96,24 @@ impl<'a> EditorWidget<'a> {
 
     /// Returns `true` if the line contains characters that render as multi-cell badges.
     pub(crate) fn line_has_badges(line_content: &str) -> bool {
-        line_content
-            .chars()
-            .any(|ch| matches!(ch, '\u{00A0}' | '\u{200B}' | '\u{200C}' | '\u{200D}'))
+        line_content.chars().any(Self::is_badge_char)
     }
 
-    /// Looks up the x offset for a column from precomputed positions,
-    /// falling back to `col * char_width` when no positions are provided.
-    pub(crate) fn col_to_x(x_positions: Option<&[f32]>, col: usize, char_width: f32) -> f32 {
-        if let Some(positions) = x_positions {
-            if col < positions.len() {
-                positions[col]
-            } else {
-                let last = positions.last().copied().unwrap_or(0.0);
-                let beyond = col.saturating_sub(positions.len().saturating_sub(1));
-                last + beyond as f32 * char_width
-            }
+    /// Returns `true` for a character drawn as a labeled badge while
+    /// special characters are shown: NBSP, ZWSP, ZWNJ or ZWJ.
+    pub(crate) fn is_badge_char(ch: char) -> bool {
+        matches!(ch, '\u{00A0}' | '\u{200B}' | '\u{200C}' | '\u{200D}')
+    }
+
+    /// Looks up the x offset for a column from precomputed positions; past
+    /// the last position, each further column adds one `char_width`.
+    pub(crate) fn col_to_x(positions: &[f32], col: usize, char_width: f32) -> f32 {
+        if col < positions.len() {
+            positions[col]
         } else {
-            col as f32 * char_width
+            let last = positions.last().copied().unwrap_or(0.0);
+            let beyond = col.saturating_sub(positions.len().saturating_sub(1));
+            last + beyond as f32 * char_width
         }
     }
 
@@ -146,7 +148,7 @@ impl<'a> EditorWidget<'a> {
                     let color = job
                         .sections
                         .iter()
-                        .find(|s| s.byte_range.contains(&byte_idx))
+                        .find(|s| s.byte_range.contains(&ByteIndex(byte_idx)))
                         .map(|s| s.format.color)
                         .unwrap_or(self.theme.text_color);
                     colors.push(color);
@@ -162,10 +164,11 @@ impl<'a> EditorWidget<'a> {
     /// Invisible characters (NBSP, ZWSP, ZWNJ, ZWJ) and line endings (CR, LF) are
     /// rendered as Notepad++-style labeled badges. Spaces and tabs use glyph overlays.
     ///
-    /// When `x_positions` is `Some`, badge-aware cumulative x offsets are used so that
-    /// badges do not overlap subsequent text.
+    /// Each overlay sits at the x `row_x` gives its column: the drawn glyph's
+    /// pen on a galley row, the badge cell on a badge row, so badges do not
+    /// overlap subsequent text.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_special_chars_overlay(
+    pub(super) fn render_special_chars_overlay(
         &self,
         painter: &egui::Painter,
         font_id: &FontId,
@@ -176,15 +179,15 @@ impl<'a> EditorWidget<'a> {
         line_content: &str,
         scroll_x: f32,
         eol: Option<LineEnding>,
-        x_positions: Option<&[f32]>,
+        row_x: &RowX,
     ) {
         let color = self.theme.special_char_color;
         let text_y = line_y + Self::text_top_offset(painter, font_id, line_height);
         let badge_font = FontId::monospace(font_id.size * 0.7);
-        let badge_char_width = char_width * 0.7;
+        let badge_char_width = char_width * BADGE_CHAR_FACTOR;
 
         for (i, ch) in line_content.chars().enumerate() {
-            let x = text_area.min.x + Self::col_to_x(x_positions, i, char_width) - scroll_x;
+            let x = text_area.min.x + row_x.col_to_x(i, char_width) - scroll_x;
             if x + char_width < text_area.min.x || x > text_area.max.x {
                 continue;
             }
@@ -261,8 +264,7 @@ impl<'a> EditorWidget<'a> {
 
         // Line ending marker, styled per the theme direction.
         if let Some(ending) = eol {
-            let eol_x = text_area.min.x
-                + Self::col_to_x(x_positions, line_content.chars().count(), char_width)
+            let eol_x = text_area.min.x + row_x.col_to_x(line_content.chars().count(), char_width)
                 - scroll_x;
             if eol_x <= text_area.max.x {
                 match self.theme.eol_marker {
@@ -482,20 +484,15 @@ mod tests {
     #[test]
     fn test_col_to_x_with_positions() {
         let positions = vec![0.0, 10.0, 25.0, 35.0];
-        assert!((EditorWidget::col_to_x(Some(&positions), 0, CHAR_W) - 0.0).abs() < f32::EPSILON);
-        assert!((EditorWidget::col_to_x(Some(&positions), 2, CHAR_W) - 25.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn test_col_to_x_without_positions() {
-        assert!((EditorWidget::col_to_x(None, 3, CHAR_W) - 30.0).abs() < f32::EPSILON);
+        assert!((EditorWidget::col_to_x(&positions, 0, CHAR_W) - 0.0).abs() < f32::EPSILON);
+        assert!((EditorWidget::col_to_x(&positions, 2, CHAR_W) - 25.0).abs() < f32::EPSILON);
     }
 
     #[test]
     fn test_col_to_x_beyond_bounds() {
         let positions = vec![0.0, 10.0, 20.0];
         // col=3 is one beyond the last index (2)
-        let x = EditorWidget::col_to_x(Some(&positions), 3, CHAR_W);
+        let x = EditorWidget::col_to_x(&positions, 3, CHAR_W);
         assert!((x - 30.0).abs() < f32::EPSILON);
     }
 

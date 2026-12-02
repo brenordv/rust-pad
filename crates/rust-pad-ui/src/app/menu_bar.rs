@@ -611,11 +611,10 @@ impl App {
 
     fn show_help_menu(&mut self, ui: &mut egui::Ui) {
         let response = ui.menu_button("Help", |ui| {
-            let problems_label = if self.problems_unread > 0 {
-                format!("Problems ({})", self.problems_unread)
-            } else {
-                "Problems".to_string()
-            };
+            let problems_label = super::problems_dialog::problems_menu_label(
+                self.problems_unread,
+                crate::problem_log::is_degraded(),
+            );
             if ui.button(problems_label).clicked() {
                 self.problems_open = true;
                 self.refresh_problem_count();

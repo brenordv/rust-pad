@@ -13,9 +13,9 @@ impl App {
     /// Find/Replace is excluded: it is non-modal and allows editing
     /// in the editor when it doesn't have focus.
     ///
-    /// External-change prompts only count as modal for the active tab.
-    /// A flagged inactive tab does not block shortcuts; the prompt
-    /// appears the next frame after the user switches to it.
+    /// External-change prompts (file changed or gone) only count as modal for
+    /// the active tab. A flagged inactive tab does not block shortcuts; the
+    /// prompt appears the next frame after the user switches to it.
     pub(crate) fn is_modal_dialog_open(&self) -> bool {
         self.go_to_line.visible
             || self.settings_open
@@ -27,7 +27,7 @@ impl App {
                 .tabs
                 .documents
                 .get(self.tabs.active)
-                .is_some_and(|d| d.external_change_detected)
+                .is_some_and(|d| d.external_change.is_some())
     }
 
     /// Returns true if any dialog is currently open (modal or non-modal).
@@ -51,6 +51,14 @@ impl App {
                 .events
                 .iter()
                 .filter_map(|e| match e {
+                    // Ctrl+S and its variants act once per press: a held key
+                    // must not save again, or answer a missing-file question
+                    // and then save over the file that came back.
+                    egui::Event::Key {
+                        key: egui::Key::S,
+                        repeat: true,
+                        ..
+                    } => None,
                     egui::Event::Key {
                         key, pressed: true, ..
                     } => Some(*key),
@@ -301,11 +309,6 @@ impl App {
         // 1. DialogState-based modals (highest priority)
         match self.dialog_state {
             DialogState::None => {}
-            DialogState::ConfirmClose(_) => {
-                self.dialog_state = DialogState::None;
-                self.closing_all = false;
-                return true;
-            }
             _ => {
                 self.dialog_state = DialogState::None;
                 return true;

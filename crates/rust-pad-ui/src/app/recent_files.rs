@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use rust_pad_config::RecentFilesCleanup;
 
+use super::workspace_ops::rebased_path;
+
 /// Owns all recent-files state for the application.
 pub struct RecentFilesManager {
     /// Whether the recent files feature is enabled.
@@ -52,6 +54,28 @@ impl RecentFilesManager {
         self.files.truncate(self.max_count);
     }
 
+    /// Moves entries at or under a renamed path to the new path, keeping
+    /// their order. Each entry is matched against the `canonical` `(old, new)`
+    /// pair first, since tracked paths are canonical, then the `raw` pair. When
+    /// a move makes two entries equal, the more recent one is kept. Returns how
+    /// many entries moved.
+    pub fn retarget(&mut self, raw: (&Path, &Path), canonical: (&Path, &Path)) -> usize {
+        let mut moved = 0;
+        for file in &mut self.files {
+            let rebased = rebased_path(file, canonical.0, canonical.1)
+                .or_else(|| rebased_path(file, raw.0, raw.1));
+            if let Some(new_path) = rebased {
+                *file = new_path;
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            let mut seen = std::collections::HashSet::new();
+            self.files.retain(|file| seen.insert(file.clone()));
+        }
+        moved
+    }
+
     /// Removes dead (non-existent) files if the cleanup mode requires it on menu open.
     pub fn cleanup_on_menu_open(&mut self) {
         if matches!(
@@ -74,6 +98,81 @@ impl RecentFilesManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── retarget() ──────────────────────────────────────────────────
+
+    fn manager_with(files: &[&str]) -> RecentFilesManager {
+        RecentFilesManager {
+            enabled: true,
+            max_count: 10,
+            cleanup: RecentFilesCleanup::default(),
+            files: files.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    fn renamed(old: &str, new: &str) -> (PathBuf, PathBuf) {
+        (PathBuf::from(old), PathBuf::from(new))
+    }
+
+    #[test]
+    fn retarget_moves_a_renamed_file_in_place() {
+        let mut mgr = manager_with(&["/w/a.txt", "/w/notes.md", "/w/b.txt"]);
+        let (old, new) = renamed("/w/notes.md", "/w/Notes.md");
+
+        let moved = mgr.retarget((&old, &new), (&old, &new));
+
+        assert_eq!(moved, 1);
+        assert_eq!(
+            mgr.files,
+            vec![
+                PathBuf::from("/w/a.txt"),
+                PathBuf::from("/w/Notes.md"),
+                PathBuf::from("/w/b.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn retarget_rebases_files_under_a_renamed_folder() {
+        let mut mgr = manager_with(&["/w/src/main.rs", "/w/srcs/other.rs"]);
+        let (old, new) = renamed("/w/src", "/w/lib");
+
+        let moved = mgr.retarget((&old, &new), (&old, &new));
+
+        assert_eq!(moved, 1);
+        assert_eq!(
+            mgr.files,
+            vec![
+                PathBuf::from("/w/lib/main.rs"),
+                PathBuf::from("/w/srcs/other.rs")
+            ]
+        );
+    }
+
+    #[test]
+    fn retarget_matches_the_raw_pair_when_the_canonical_one_misses() {
+        let mut mgr = manager_with(&["/link/notes.md"]);
+        let (raw_old, raw_new) = renamed("/link/notes.md", "/link/todo.md");
+        let (canonical_old, canonical_new) = renamed("/real/notes.md", "/real/todo.md");
+
+        let moved = mgr.retarget((&raw_old, &raw_new), (&canonical_old, &canonical_new));
+
+        assert_eq!(moved, 1);
+        assert_eq!(mgr.files, vec![PathBuf::from("/link/todo.md")]);
+    }
+
+    #[test]
+    fn retarget_keeps_the_more_recent_entry_when_a_move_creates_a_duplicate() {
+        let mut mgr = manager_with(&["/w/old.md", "/w/other.md", "/w/new.md"]);
+        let (old, new) = renamed("/w/old.md", "/w/new.md");
+
+        mgr.retarget((&old, &new), (&old, &new));
+
+        assert_eq!(
+            mgr.files,
+            vec![PathBuf::from("/w/new.md"), PathBuf::from("/w/other.md")]
+        );
+    }
 
     // ── new() ───────────────────────────────────────────────────────
 

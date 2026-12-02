@@ -3,10 +3,12 @@
 /// Handles creating, opening, closing, switching workspaces, and
 /// adding/removing folders. Bridges the sidebar UI actions with the
 /// persistence layer and filesystem watcher.
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use rust_pad_config::{WorkspaceEntry, WorkspaceStore};
 
+use super::unwatched_folder::report_unwatched_folder;
 use super::App;
 use crate::workspace::scanner::scan_directory;
 use crate::workspace::sidebar::SidebarAction;
@@ -87,15 +89,39 @@ fn scan_workspace_folders(
     (tree, watcher)
 }
 
-/// Starts watching a folder if the watcher is available and the folder exists.
+/// Starts watching a folder if the watcher is available and the folder exists,
+/// and reports a folder that can't be watched.
 fn try_watch_folder(watcher: &mut Option<WorkspaceWatcher>, folder_path: &Path) {
     if let Some(ref mut w) = watcher {
         if folder_path.is_dir() {
-            if let Err(e) = w.watch(folder_path) {
-                tracing::warn!("Failed to watch {}: {e}", folder_path.display());
-            }
+            report_unwatched_folder(folder_path, w.watch(folder_path));
         }
     }
+}
+
+/// Advice to restart rust-pad after a workspace change couldn't be saved.
+/// After its first I/O failure redb refuses every access until the database is
+/// reopened, and a restart reopens it.
+const RESTART_HINT: &str =
+    "If this keeps happening, restart rust-pad to reopen the workspace database.";
+
+/// Reports a workspace edit that wasn't saved: a structured warning with the
+/// error chain, and `message` followed by `error` in Help > Problems.
+///
+/// The cause goes last because redb's own error text ends in a period.
+fn report_unsaved_workspace_edit(
+    workspace_id: &str,
+    edit: &'static str,
+    message: &str,
+    error: &anyhow::Error,
+) {
+    tracing::warn!(
+        workspace_id,
+        edit,
+        error = %format!("{error:#}"),
+        "Workspace edit not saved"
+    );
+    crate::problem_log::log_problem(&format!("{message} Cause: {error:#}"));
 }
 
 /// Rewrites workspace-root paths after `old` was renamed to `new`, so roots
@@ -131,6 +157,81 @@ pub(crate) fn rewrite_folder_strings(folders: &mut [String], old: &Path, new: &P
     }
 }
 
+/// Returns `path` re-based from `old` onto `new` when `path` is `old` itself
+/// or lies under it, and `None` when renaming `old` does not affect `path`.
+///
+/// Matching is component-wise, so `.../notes.md.bak` is not under
+/// `.../notes.md`. Equality is its own branch because joining an empty
+/// remainder would leave a trailing separator on `new`.
+pub(crate) fn rebased_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    if path == old {
+        return Some(new.to_path_buf());
+    }
+    path.strip_prefix(old).ok().map(|rest| new.join(rest))
+}
+
+/// Spells a rename's `(old, new)` pair through the canonical form of their
+/// shared `parent`.
+///
+/// The entry names are joined onto the canonical parent instead of
+/// canonicalizing the entry itself, so a renamed symlink pairs with its own
+/// location rather than its target's. `canonical_parent` is the outcome of
+/// canonicalizing `parent`; on error the names are joined onto `parent` as
+/// given, which is the raw pair.
+fn canonical_rename_pair(
+    parent: &Path,
+    canonical_parent: std::io::Result<PathBuf>,
+    old_name: &OsStr,
+    new_name: &str,
+) -> (PathBuf, PathBuf) {
+    let base = match canonical_parent {
+        Ok(canonical) => canonical,
+        Err(e) => {
+            // Best-effort: without the canonical parent, only tabs holding the
+            // raw spelling are retargeted or guarded.
+            tracing::warn!(
+                error = %e,
+                parent = %parent.display(),
+                "Rename: canonical parent unavailable, matching raw tab paths only",
+            );
+            parent.to_path_buf()
+        }
+    };
+    (base.join(old_name), base.join(new_name))
+}
+
+/// Reports a rename refused because the target couldn't be checked.
+fn refuse_unchecked_rename(new_path: &Path, error: &std::io::Error) {
+    crate::problem_log::warn_problem(&format!(
+        "Couldn't check whether '{}' is a different file; rename refused: {error}",
+        new_path.display()
+    ));
+}
+
+/// Whether a case-only rename of `old_path` took effect, from `took_effect`:
+/// whether the parent now lists the new name exactly. Some case-insensitive
+/// filesystems accept such a rename without changing anything; that, or a
+/// listing that fails, is reported and the rename is treated as not done.
+fn complete_case_only_rename(old_path: &Path, took_effect: std::io::Result<bool>) -> bool {
+    match took_effect {
+        Ok(true) => true,
+        Ok(false) => {
+            crate::problem_log::warn_problem(&format!(
+                "The filesystem kept '{}' under its old name",
+                old_path.display()
+            ));
+            false
+        }
+        Err(e) => {
+            crate::problem_log::warn_problem(&format!(
+                "Couldn't confirm that '{}' was renamed: {e}",
+                old_path.display()
+            ));
+            false
+        }
+    }
+}
+
 /// Scans a directory if it exists, returning an empty list on failure or non-directory paths.
 fn scan_dir_safe(folder_path: &Path, show_hidden: bool) -> Vec<TreeEntry> {
     if folder_path.is_dir() {
@@ -140,29 +241,31 @@ fn scan_dir_safe(folder_path: &Path, show_hidden: bool) -> Vec<TreeEntry> {
     }
 }
 
+/// The rule [`is_valid_simple_name`] enforces, in plain words.
+pub(crate) const INVALID_NAME_RULE: &str =
+    "a name can't be empty, '.' or '..', contain '/', '\\', ':' or a character below U+0020, \
+     or end with '.' or a space";
+
 /// Returns true if `name` is a simple, single-segment file or folder name
 /// safe to pass to `parent.join(name)` without enabling path traversal.
 ///
 /// Rejects: empty input, the special `.` / `..` segments, path separators
-/// (`/` and `\`), embedded NUL, absolute Unix paths, and Windows drive
-/// prefixes (`X:` form). Control characters (< 0x20) are also rejected
-/// to keep workspace tree labels well-formed.
+/// (`/` and `\`), embedded NUL, absolute Unix paths, and `:` anywhere, on
+/// every platform: Windows reserves `:` (a drive prefix, and `a:b` names the
+/// stream `b` of file `a`), so a shared workspace never carries a name
+/// Windows can't hold. A last character of `.` or a space is rejected on
+/// every platform too: Windows drops it, so `notes.md.` would name `notes.md`.
+/// Control characters (< 0x20) are also rejected to keep workspace tree
+/// labels well-formed.
 pub(crate) fn is_valid_simple_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false;
     }
-    if name.starts_with('/') {
+    if name.starts_with('/') || name.ends_with(['.', ' ']) {
         return false;
     }
-    // Windows drive prefix like "C:" or "C:\\..."
-    let mut chars = name.chars();
-    if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
-        if first.is_ascii_alphabetic() && second == ':' {
-            return false;
-        }
-    }
     for c in name.chars() {
-        if c == '/' || c == '\\' || c == '\0' || (c as u32) < 0x20 {
+        if c == '/' || c == '\\' || c == ':' || c == '\0' || (c as u32) < 0x20 {
             return false;
         }
     }
@@ -235,9 +338,20 @@ const SYMLINK_LOOP_DEPTH: usize = 64;
 
 /// Maximum filesystem events applied to the sidebar tree per frame.
 ///
-/// Bounds work per tick so a watcher event storm cannot starve the UI.
-/// Surplus events stay queued and are drained on subsequent ticks.
+/// Bounds work per tick so a watcher event storm cannot starve the UI: a
+/// larger drain is replaced by one rescan of the workspace from disk.
 const MAX_WATCHER_EVENTS_PER_TICK: usize = 1000;
+
+/// Returns `events` and `None` when there are at most `cap` of them;
+/// otherwise a single [`FsEvent::Rescan`] and the number of events it
+/// replaces.
+fn cap_watcher_events(events: Vec<FsEvent>, cap: usize) -> (Vec<FsEvent>, Option<usize>) {
+    if events.len() <= cap {
+        return (events, None);
+    }
+    let replaced = events.len();
+    (vec![FsEvent::Rescan], Some(replaced))
+}
 
 /// Minimum interval between overflow warnings in the log.
 const WATCHER_OVERFLOW_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -364,7 +478,7 @@ impl App {
         }
 
         if let Err(e) = store.set_active_workspace_id(Some(&entry.id)) {
-            tracing::warn!("Failed to set active workspace: {e}");
+            tracing::warn!(error = %format!("{e:#}"), "Failed to set active workspace");
         }
 
         self.activate_sidebar(
@@ -395,7 +509,7 @@ impl App {
         let entries = match store.list_workspaces() {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!("Failed to list workspaces: {e}");
+                tracing::warn!(error = %format!("{e:#}"), "Failed to list workspaces");
                 return;
             }
         };
@@ -406,7 +520,7 @@ impl App {
         };
 
         if let Err(e) = store.set_active_workspace_id(Some(&entry.id)) {
-            tracing::warn!("Failed to set active workspace: {e}");
+            tracing::warn!(error = %format!("{e:#}"), "Failed to set active workspace");
         }
 
         let (tree, watcher) =
@@ -424,7 +538,7 @@ impl App {
 
         if let Some(store) = &self.workspace_store {
             if let Err(e) = store.set_active_workspace_id(None) {
-                tracing::warn!("Failed to clear active workspace: {e}");
+                tracing::warn!(error = %format!("{e:#}"), "Failed to clear active workspace");
             }
         }
     }
@@ -475,17 +589,18 @@ impl App {
             return;
         }
 
-        // Update store
         let folder_str = folder_path.to_string_lossy().into_owned();
-        let mut entries = store.list_workspaces().unwrap_or_default();
-        if let Some(ws) = entries.iter_mut().find(|e| e.id == ws_id) {
-            ws.folders.push(folder_str);
-            if let Err(e) = store.save_workspace(ws) {
-                crate::problem_log::warn_problem(&format!(
-                    "Failed to save workspace after adding folder: {e}"
-                ));
-                return;
-            }
+        if let Err(e) = store.update_workspace(&ws_id, |ws| ws.folders.push(folder_str)) {
+            report_unsaved_workspace_edit(
+                &ws_id,
+                "add_folder",
+                &format!(
+                    "Folder '{}' was not added: the workspace couldn't be saved. {RESTART_HINT}",
+                    folder_path.display()
+                ),
+                &e,
+            );
+            return;
         }
 
         // Scan, watch, and add to tree
@@ -519,6 +634,21 @@ impl App {
             return;
         };
 
+        let folder_str = path.to_string_lossy().into_owned();
+        if let Err(e) = store.update_workspace(&ws_id, |ws| ws.folders.retain(|f| f != &folder_str))
+        {
+            report_unsaved_workspace_edit(
+                &ws_id,
+                "remove_folder",
+                &format!(
+                    "Folder '{}' was not removed: the workspace couldn't be saved. {RESTART_HINT}",
+                    path.display()
+                ),
+                &e,
+            );
+            return;
+        }
+
         // Stop watching
         if let Some(ref mut w) = self.workspace_sidebar.watcher {
             let _ = w.unwatch(path);
@@ -526,16 +656,6 @@ impl App {
 
         // Remove from tree
         self.workspace_sidebar.tree.retain(|r| r.path != path);
-
-        // Update store
-        let folder_str = path.to_string_lossy().into_owned();
-        let mut entries = store.list_workspaces().unwrap_or_default();
-        if let Some(ws) = entries.iter_mut().find(|e| e.id == ws_id) {
-            ws.folders.retain(|f| f != &folder_str);
-            if let Err(e) = store.save_workspace(ws) {
-                tracing::warn!("Failed to save workspace after removing folder: {e}");
-            }
-        }
     }
 
     /// Renames the active workspace.
@@ -544,12 +664,17 @@ impl App {
             return;
         };
 
-        let mut entries = store.list_workspaces().unwrap_or_default();
-        if let Some(ws) = entries.iter_mut().find(|e| e.id == id) {
-            ws.name = new_name.to_string();
-            if let Err(e) = store.save_workspace(ws) {
-                tracing::warn!("Failed to rename workspace: {e}");
-            }
+        if let Err(e) = store.update_workspace(id, |ws| ws.name = new_name.to_string()) {
+            report_unsaved_workspace_edit(
+                id,
+                "rename",
+                &format!(
+                    "The workspace was not renamed to '{new_name}': it couldn't be saved. \
+                     {RESTART_HINT}"
+                ),
+                &e,
+            );
+            return;
         }
 
         if self.workspace_sidebar.workspace_id.as_deref() == Some(id) {
@@ -566,7 +691,7 @@ impl App {
 
         if let Some(store) = &self.workspace_store {
             if let Err(e) = store.delete_workspace(id) {
-                tracing::warn!("Failed to delete workspace: {e}");
+                tracing::warn!(error = %format!("{e:#}"), "Failed to delete workspace");
             }
         }
         self.invalidate_workspace_cache();
@@ -575,8 +700,9 @@ impl App {
     /// Creates a new empty file with the given name in the specified directory.
     pub(crate) fn create_new_file_in_workspace(&mut self, parent: &Path, name: &str) {
         if !is_valid_simple_name(name) {
-            crate::problem_log::warn_problem(&format!(
-                "Name '{name}' rejected: contains invalid characters or path separators"
+            tracing::warn!(action = "new file", name = ?name, "Name rejected");
+            crate::problem_log::log_problem(&format!(
+                "Name '{name}' rejected: {INVALID_NAME_RULE}"
             ));
             return;
         }
@@ -602,8 +728,9 @@ impl App {
     /// Creates a new subdirectory with the given name in the specified directory.
     pub(crate) fn create_new_folder_in_workspace(&mut self, parent: &Path, name: &str) {
         if !is_valid_simple_name(name) {
-            crate::problem_log::warn_problem(&format!(
-                "Name '{name}' rejected: contains invalid characters or path separators"
+            tracing::warn!(action = "new folder", name = ?name, "Name rejected");
+            crate::problem_log::log_problem(&format!(
+                "Name '{name}' rejected: {INVALID_NAME_RULE}"
             ));
             return;
         }
@@ -627,23 +754,62 @@ impl App {
     }
 
     /// Renames a file or folder in the workspace.
+    ///
+    /// Open tabs on the entry, or on files under a renamed folder, follow it
+    /// to the new location. The rename is refused when an open tab already
+    /// sits on the target path, since both tabs would then save to one file.
     pub(crate) fn rename_entry_in_workspace(&mut self, old_path: &Path, new_name: &str) {
         // TODO(security): reject Windows reserved names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
-        // TODO(security): handle Windows trailing dots/spaces stripped silently by NTFS.
         // TODO(security): canonicalize the post-rename path and re-check workspace containment.
         if !is_valid_simple_name(new_name) {
-            crate::problem_log::warn_problem(&format!(
-                "Name '{new_name}' rejected: contains invalid characters or path separators"
+            tracing::warn!(action = "rename", path = ?old_path, name = ?new_name, "Name rejected");
+            crate::problem_log::log_problem(&format!(
+                "Name '{new_name}' rejected: {INVALID_NAME_RULE}"
             ));
             return;
         }
-        let Some(parent) = old_path.parent() else {
+        let (Some(parent), Some(old_name)) = (old_path.parent(), old_path.file_name()) else {
             return;
         };
         let new_path = parent.join(new_name);
 
-        if new_path.exists() {
-            crate::problem_log::warn_problem(&format!("'{}' already exists", new_path.display()));
+        // On a case-insensitive filesystem a case-only rename finds the entry
+        // itself at `new_path`; it is allowed only when the filesystem says
+        // both names reach that one entry.
+        let case_only = match new_path.try_exists() {
+            Ok(false) => false,
+            Ok(true) => {
+                match super::case_rename::names_same_entry(parent, old_path, &new_path, new_name) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        crate::problem_log::warn_problem(&format!(
+                            "'{}' already exists",
+                            new_path.display()
+                        ));
+                        return;
+                    }
+                    Err(e) => {
+                        refuse_unchecked_rename(&new_path, &e);
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                refuse_unchecked_rename(&new_path, &e);
+                return;
+            }
+        };
+
+        // A tab holds whichever spelling opened it: tree rows give the raw
+        // path, while Recent Files and Find in Folder give the canonical one.
+        let (canonical_old, canonical_new) =
+            canonical_rename_pair(parent, std::fs::canonicalize(parent), old_name, new_name);
+
+        if self.open_tab_at_or_under(&new_path) || self.open_tab_at_or_under(&canonical_new) {
+            crate::problem_log::warn_problem(&format!(
+                "'{}' is open in a tab; close it before renaming onto that name",
+                new_path.display()
+            ));
             return;
         }
 
@@ -655,6 +821,27 @@ impl App {
             ));
             return;
         }
+        if case_only
+            && !complete_case_only_rename(
+                old_path,
+                super::case_rename::lists_exact_name(parent, new_name),
+            )
+        {
+            return;
+        }
+
+        let tabs_retargeted =
+            self.retarget_open_documents((old_path, &new_path), (&canonical_old, &canonical_new));
+        let recent_retargeted = self
+            .recent_files
+            .retarget((old_path, &new_path), (&canonical_old, &canonical_new));
+        tracing::info!(
+            tabs_retargeted,
+            recent_retargeted,
+            old = %old_path.display(),
+            new = %new_path.display(),
+            "Workspace entry renamed",
+        );
 
         self.notify_tree(&FsEvent::Removed(old_path.to_path_buf()));
         self.notify_tree(&FsEvent::Created(new_path.clone()));
@@ -666,12 +853,42 @@ impl App {
 
         // Keep the highlight on the renamed row (root_index is unchanged).
         if let Some(sel) = self.workspace_sidebar.selected.as_mut() {
-            if sel.path.as_path() == old_path {
-                sel.path = new_path.clone();
-            } else if let Ok(rest) = sel.path.strip_prefix(old_path) {
-                sel.path = new_path.join(rest);
+            if let Some(rebased) = rebased_path(&sel.path, old_path, &new_path) {
+                sel.path = rebased;
             }
         }
+    }
+
+    /// Returns true when an open tab's file is `path` or lies under it.
+    fn open_tab_at_or_under(&self, path: &Path) -> bool {
+        self.tabs.documents.iter().any(|doc| {
+            doc.file_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with(path))
+        })
+    }
+
+    /// Re-points every open tab whose file is, or lies under, a renamed entry
+    /// at the entry's new location. A tab matches when its path rebases under
+    /// either the `raw` or the `canonical` spelling of the `(old, new)` pair.
+    /// Only each tab's path and title change; buffer, modified state, and
+    /// history stay as they are. Returns the number of tabs re-pointed.
+    fn retarget_open_documents(&mut self, raw: (&Path, &Path), canonical: (&Path, &Path)) -> usize {
+        let mut retargeted = 0;
+        for doc in &mut self.tabs.documents {
+            let Some(new_path) = doc.file_path.as_deref().and_then(|p| {
+                rebased_path(p, raw.0, raw.1).or_else(|| rebased_path(p, canonical.0, canonical.1))
+            }) else {
+                continue;
+            };
+            doc.title = new_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".to_string());
+            doc.file_path = Some(new_path);
+            retargeted += 1;
+        }
+        retargeted
     }
 
     /// Reconciles workspace-root paths after `old_path` was renamed to
@@ -698,11 +915,11 @@ impl App {
             .filter(|(old, root)| *old != &root.path)
             .map(|(old, root)| (old.clone(), root.path.clone()))
             .collect();
-        for (old_root, new_root) in rewatch {
+        for (old_root, new_root) in &rewatch {
             if let Some(w) = self.workspace_sidebar.watcher.as_mut() {
-                let _ = w.unwatch(&old_root);
+                let _ = w.unwatch(old_root);
             }
-            try_watch_folder(&mut self.workspace_sidebar.watcher, &new_root);
+            try_watch_folder(&mut self.workspace_sidebar.watcher, new_root);
         }
 
         // Re-scan so duplicate rows re-read the renamed folder's contents.
@@ -713,12 +930,29 @@ impl App {
             self.workspace_store.as_ref(),
             self.workspace_sidebar.workspace_id.clone(),
         ) {
-            let mut entries = store.list_workspaces().unwrap_or_default();
-            if let Some(ws) = entries.iter_mut().find(|e| e.id == ws_id) {
+            if let Err(e) = store.update_workspace(&ws_id, |ws| {
                 rewrite_folder_strings(&mut ws.folders, old_path, new_path);
-                if let Err(e) = store.save_workspace(ws) {
-                    tracing::warn!("Failed to persist workspace after folder rename: {e}");
-                }
+            }) {
+                // The store may still hold paths from before an earlier rename
+                // whose save also failed, so the message names only the roots'
+                // new paths, never the paths a restart will list.
+                let moved_roots = rewatch
+                    .iter()
+                    .map(|(_, new_root)| format!("'{}'", new_root.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                report_unsaved_workspace_edit(
+                    &ws_id,
+                    "root_rename",
+                    &format!(
+                        "Renamed '{}' to '{}', but the workspace couldn't save the new folder \
+                         paths. After a restart the workspace lists their earlier paths as \
+                         unavailable; remove each unavailable folder and add {moved_roots}.",
+                        old_path.display(),
+                        new_path.display()
+                    ),
+                    &e,
+                );
             }
         }
 
@@ -740,12 +974,7 @@ impl App {
                 self.open_file_path(&path);
             }
             SidebarAction::DeleteFile(path) => {
-                if let Err(e) = trash::delete(&path) {
-                    crate::problem_log::warn_problem(&format!(
-                        "Failed to delete '{}': {e}",
-                        path.display()
-                    ));
-                }
+                self.delete_workspace_entry(&path);
             }
             SidebarAction::AddFolder => {
                 self.add_folder_to_workspace();
@@ -1044,32 +1273,45 @@ impl App {
     }
 
     /// Polls filesystem events and applies them to the sidebar tree.
-    ///
-    /// Caps work to [`MAX_WATCHER_EVENTS_PER_TICK`] events per call to keep
-    /// the UI responsive during event storms (overlapping watchers,
-    /// large refactors). Excess events stay queued for the next tick.
     pub(crate) fn tick_workspace_watcher(&mut self) {
-        let mut events = self
+        let events = self
             .workspace_sidebar
             .watcher
             .as_ref()
             .map(|w| w.poll_events())
             .unwrap_or_default();
+        self.apply_watcher_events(events);
+    }
 
-        let overflowed = events.len() > MAX_WATCHER_EVENTS_PER_TICK;
-        if overflowed {
-            let dropped = events.len() - MAX_WATCHER_EVENTS_PER_TICK;
-            events.truncate(MAX_WATCHER_EVENTS_PER_TICK);
+    /// Applies one drain of watcher events to the sidebar tree.
+    ///
+    /// A drain of more than [`MAX_WATCHER_EVENTS_PER_TICK`] events, from an
+    /// event storm (overlapping watchers, large refactors), is replaced by
+    /// one rescan that reloads every root from disk, so the UI stays
+    /// responsive and no change is lost.
+    pub(crate) fn apply_watcher_events(&mut self, events: Vec<FsEvent>) {
+        let watcher_missed_events = events.contains(&FsEvent::Rescan);
+        let (events, replaced) = cap_watcher_events(events, MAX_WATCHER_EVENTS_PER_TICK);
+        if let Some(replaced) = replaced {
             let now = std::time::Instant::now();
             let should_log = self
                 .last_watcher_overflow_log
                 .is_none_or(|t| now.duration_since(t) > WATCHER_OVERFLOW_LOG_INTERVAL);
             if should_log {
                 tracing::warn!(
-                    "Watcher tick overflowed: {dropped} events dropped (cap={MAX_WATCHER_EVENTS_PER_TICK})"
+                    replaced,
+                    cap = MAX_WATCHER_EVENTS_PER_TICK,
+                    "Watcher tick overflowed; reloading the workspace from disk"
                 );
                 self.last_watcher_overflow_log = Some(now);
             }
+        }
+
+        if watcher_missed_events {
+            tracing::info!(
+                roots = self.workspace_sidebar.tree.len(),
+                "Filesystem watcher missed events; reloading workspace roots from disk"
+            );
         }
 
         for event in &events {
@@ -1160,6 +1402,57 @@ impl App {
 mod tests {
     use super::super::tests::app_with_workspace;
     use super::*;
+    use rust_pad_config::test_storage::SharedMemoryStorage;
+
+    fn modified_events(path: &Path, count: usize) -> Vec<FsEvent> {
+        (0..count)
+            .map(|_| FsEvent::Modified(path.to_path_buf()))
+            .collect()
+    }
+
+    #[test]
+    fn cap_watcher_events_keeps_a_drain_at_or_under_the_cap() {
+        let path = Path::new("/project/a.txt");
+
+        let under = cap_watcher_events(modified_events(path, 2), 3);
+        let at = cap_watcher_events(modified_events(path, 3), 3);
+
+        assert_eq!(under, (modified_events(path, 2), None));
+        assert_eq!(at, (modified_events(path, 3), None));
+    }
+
+    #[test]
+    fn cap_watcher_events_replaces_a_drain_over_the_cap_with_one_rescan() {
+        let path = Path::new("/project/a.txt");
+
+        let capped = cap_watcher_events(modified_events(path, 4), 3);
+
+        assert_eq!(capped, (vec![FsEvent::Rescan], Some(4)));
+    }
+
+    #[test]
+    fn apply_watcher_events_over_the_cap_still_shows_the_last_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, "").unwrap();
+        let mut app = super::super::tests::test_app();
+        app.workspace_sidebar.tree = vec![crate::workspace::tree::FolderRoot {
+            path: dir.path().to_path_buf(),
+            entries: crate::workspace::scanner::scan_directory(dir.path(), false).unwrap(),
+            expanded: true,
+        }];
+        let added = dir.path().join("added.txt");
+        std::fs::write(&added, "").unwrap();
+        let mut events = modified_events(&existing, MAX_WATCHER_EVENTS_PER_TICK);
+        events.push(FsEvent::Created(added.clone()));
+
+        app.apply_watcher_events(events);
+
+        assert!(app.workspace_sidebar.tree[0]
+            .entries
+            .iter()
+            .any(|entry| entry.path == added));
+    }
 
     /// Serialises the gate tests that assert against the global problem-log
     /// singleton, so a concurrent test cannot shift the `records_since`
@@ -2022,6 +2315,27 @@ mod tests {
     }
 
     #[test]
+    fn is_valid_simple_name_rejects_a_colon_anywhere() {
+        assert!(!is_valid_simple_name("notes:v2"));
+        assert!(!is_valid_simple_name("a:b"));
+        assert!(!is_valid_simple_name("notes:"));
+        assert!(!is_valid_simple_name("a::$DATA"));
+    }
+
+    #[test]
+    fn is_valid_simple_name_rejects_a_trailing_dot_or_space() {
+        assert!(!is_valid_simple_name("Notes.md."));
+        assert!(!is_valid_simple_name("notes."));
+        assert!(!is_valid_simple_name("..."));
+        assert!(!is_valid_simple_name("a "));
+        assert!(!is_valid_simple_name("a. "));
+        assert!(!is_valid_simple_name("a ."));
+        assert!(is_valid_simple_name(".gitignore"));
+        assert!(is_valid_simple_name("a.b"));
+        assert!(is_valid_simple_name(" a"));
+    }
+
+    #[test]
     fn test_is_valid_simple_name_rejects_control_chars() {
         assert!(!is_valid_simple_name("foo\0bar"));
         assert!(!is_valid_simple_name("foo\nbar"));
@@ -2759,7 +3073,138 @@ mod tests {
         assert_eq!(folders[2], "/ws/ab", "sibling prefix untouched");
     }
 
+    /// An App over a workspace store on `SharedMemoryStorage`, with a
+    /// workspace named `name` created and active.
+    fn app_on_switchable_store(name: &str) -> (App, SharedMemoryStorage, String) {
+        let storage = SharedMemoryStorage::new();
+        let mut app = super::super::tests::test_app();
+        app.workspace_store =
+            Some(WorkspaceStore::from_database(storage.open_database().unwrap()).unwrap());
+        app.create_workspace(name);
+        let ws_id = app.workspace_sidebar.workspace_id.clone().unwrap();
+        (app, storage, ws_id)
+    }
+
+    /// Drops the App's store (poisoned by an injected failure), switches
+    /// reads back on and returns workspace `id` as a fresh database reads it.
+    fn stored_workspace(app: &mut App, storage: &SharedMemoryStorage, id: &str) -> WorkspaceEntry {
+        drop(app.workspace_store.take());
+        storage.fail_reads(false);
+        WorkspaceStore::from_database(storage.open_database().unwrap())
+            .unwrap()
+            .list_workspaces()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn add_folder_is_not_shown_when_the_workspace_cant_be_saved() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("AddUnsaved");
+        let kept = tempfile::tempdir().unwrap();
+        let added = tempfile::tempdir().unwrap();
+        app.add_folder_path_to_workspace(kept.path());
+        let needle = format!(
+            "'{}' was not added: the workspace couldn't be saved",
+            added.path().display()
+        );
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&needle, || app.add_folder_path_to_workspace(added.path()));
+
+        assert_eq!(app.workspace_sidebar.tree.len(), 1);
+        let stored = stored_workspace(&mut app, &storage, &ws_id);
+        assert_eq!(stored.folders, vec![kept.path().to_string_lossy()]);
+    }
+
+    #[test]
+    fn remove_folder_keeps_the_folder_when_the_workspace_cant_be_saved() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("RemoveUnsaved");
+        let folder = tempfile::tempdir().unwrap();
+        app.add_folder_path_to_workspace(folder.path());
+        let needle = format!("'{}' was not removed", folder.path().display());
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&needle, || app.remove_folder_from_workspace(folder.path()));
+
+        assert_eq!(app.workspace_sidebar.tree.len(), 1);
+        assert_eq!(app.workspace_sidebar.tree[0].path, folder.path());
+        let stored = stored_workspace(&mut app, &storage, &ws_id);
+        assert_eq!(stored.folders, vec![folder.path().to_string_lossy()]);
+    }
+
+    #[test]
+    fn rename_workspace_keeps_the_old_name_when_it_cant_be_saved() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("RenameUnsaved");
+        let new_name = "RenameUnsaved renamed while reads fail";
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&format!("was not renamed to '{new_name}'"), || {
+            app.rename_workspace(&ws_id, new_name)
+        });
+
+        assert_eq!(app.workspace_sidebar.workspace_name, "RenameUnsaved");
+        assert_eq!(
+            stored_workspace(&mut app, &storage, &ws_id).name,
+            "RenameUnsaved"
+        );
+    }
+
     // ── propagate_root_rename (folder that is a workspace root) ───────
+
+    #[test]
+    fn root_rename_reports_when_the_new_path_cant_be_saved() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("RootRenameUnsaved");
+        let parent = tempfile::tempdir().unwrap();
+        let old = parent.path().join("proj");
+        std::fs::create_dir(&old).unwrap();
+        app.add_folder_path_to_workspace(&old);
+        let new = parent.path().join("renamed");
+        let needle = format!(
+            "earlier paths as unavailable; remove each unavailable folder and add '{}'.",
+            new.display()
+        );
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&needle, || app.rename_entry_in_workspace(&old, "renamed"));
+
+        assert_eq!(app.workspace_sidebar.tree[0].path, new);
+        let stored = stored_workspace(&mut app, &storage, &ws_id);
+        assert_eq!(stored.folders, vec![old.to_string_lossy()]);
+    }
+
+    #[test]
+    fn root_rename_names_every_moved_root_when_the_save_fails() {
+        let (mut app, storage, ws_id) = app_on_switchable_store("NestedRootRenameUnsaved");
+        let parent = tempfile::tempdir().unwrap();
+        let sub = parent.path().join("sub");
+        let roots = [parent.path().to_path_buf(), sub.join("a"), sub.join("b")];
+        std::fs::create_dir_all(&roots[1]).unwrap();
+        std::fs::create_dir_all(&roots[2]).unwrap();
+        for root in &roots {
+            app.add_folder_path_to_workspace(root);
+        }
+        app.workspace_sidebar.watcher = None;
+        let moved = parent.path().join("sub2");
+        let needle = format!(
+            "add '{}', '{}'.",
+            moved.join("a").display(),
+            moved.join("b").display()
+        );
+        storage.fail_reads(true);
+
+        assert_emits_problem_code(&needle, || app.rename_entry_in_workspace(&sub, "sub2"));
+
+        let stored = stored_workspace(&mut app, &storage, &ws_id);
+        assert_eq!(
+            stored.folders,
+            roots
+                .iter()
+                .map(|r| r.to_string_lossy())
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn rename_root_folder_repoints_tree_selection_and_store() {
@@ -2827,6 +3272,357 @@ mod tests {
             app.workspace_sidebar.selected.as_ref().unwrap().path,
             new.join("a.txt"),
             "a child of the renamed root is re-based under the new path",
+        );
+    }
+
+    // ── open tabs follow a sidebar rename ─────────────────────────────
+
+    /// Builds an app whose active workspace holds a fresh folder containing
+    /// the file `name`. Returns the app, its store dir, the folder, and the
+    /// file path; both temp dirs must outlive the test.
+    fn app_with_workspace_file(name: &str) -> (App, tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let (mut app, store_dir) = app_with_workspace();
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join(name);
+        std::fs::write(&file, "original").unwrap();
+        app.create_workspace("Open Tab Rename");
+        app.add_folder_path_to_workspace(folder.path());
+        (app, store_dir, folder, file)
+    }
+
+    /// File paths of every open tab, in tab order (untitled tabs skipped).
+    fn open_tab_paths(app: &App) -> Vec<PathBuf> {
+        app.tabs
+            .documents
+            .iter()
+            .filter_map(|d| d.file_path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn rename_entry_retargets_open_tab_so_save_writes_new_file() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        app.tabs.open_file(&old).unwrap();
+        app.tabs.active_doc_mut().insert_text("edited ");
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+        app.tabs.active_doc_mut().save().unwrap();
+
+        assert!(!old.exists(), "saving must not recreate the old file");
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join("ideas.md")).unwrap(),
+            "edited original",
+        );
+    }
+
+    #[test]
+    fn renaming_from_the_sidebar_never_asks_about_the_old_path() {
+        let (mut app, _store, _folder, old) = app_with_workspace_file("asked.md");
+        app.tabs.open_file(&old).unwrap();
+        let mut monitor = crate::app::LiveMonitorController::due();
+
+        app.rename_entry_in_workspace(&old, "renamed.md");
+        monitor.tick(&mut app.tabs, &[], None);
+
+        assert_eq!(app.tabs.active_doc().external_change, None);
+        assert!(!monitor.wants_poll_soon());
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn case_insensitive(dir: &Path) -> bool {
+        std::fs::write(dir.join("probe"), b"").unwrap();
+        let insensitive = dir.join("PROBE").exists();
+        std::fs::remove_file(dir.join("probe")).unwrap();
+        insensitive
+    }
+
+    #[test]
+    fn rename_entry_changes_only_the_case_and_the_tab_follows() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        app.tabs.open_file(&old).unwrap();
+
+        app.rename_entry_in_workspace(&old, "Notes.md");
+
+        assert_eq!(dir_names(folder.path()), vec!["Notes.md".to_string()]);
+        assert_eq!(app.tabs.active_doc().title, "Notes.md");
+    }
+
+    #[test]
+    fn rename_entry_onto_a_name_another_entry_holds_is_refused() {
+        let (mut app, _store, folder, notes) = app_with_workspace_file("notes.md");
+        let (source, holder) = if case_insensitive(folder.path()) {
+            (folder.path().join("bar.md"), notes.clone())
+        } else {
+            (notes.clone(), folder.path().join("Notes.md"))
+        };
+        std::fs::write(&source, "source").unwrap();
+        std::fs::write(&holder, "holder").unwrap();
+
+        app.rename_entry_in_workspace(&source, "Notes.md");
+
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "source");
+        assert_eq!(std::fs::read_to_string(&holder).unwrap(), "holder");
+    }
+
+    #[test]
+    fn rename_entry_refuses_a_name_ending_in_a_dot() {
+        let (mut app, _store, folder, notes) = app_with_workspace_file("notes.md");
+        app.tabs.open_file(&notes).unwrap();
+
+        assert_emits_problem_code("end with '.' or a space", || {
+            app.rename_entry_in_workspace(&notes, "Notes.md.");
+        });
+
+        assert_eq!(dir_names(folder.path()), vec!["notes.md".to_string()]);
+        assert_eq!(open_tab_paths(&app), vec![notes]);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn rename_entry_refuses_when_the_existing_target_cant_be_compared() {
+        let (mut app, _store, folder, notes) = app_with_workspace_file("notes.md");
+        let missing = folder.path().join("gone.md");
+        assert!(case_insensitive(folder.path()));
+
+        assert_emits_problem_code("Couldn't check", || {
+            app.rename_entry_in_workspace(&missing, "NOTES.md");
+        });
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_entry_refuses_a_name_windows_cant_check() {
+        let (mut app, _store, _folder, notes) = app_with_workspace_file("notes.md");
+
+        assert_emits_problem_code("Couldn't check", || {
+            app.rename_entry_in_workspace(&notes, "what?.md");
+        });
+        assert!(notes.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_entry_refuses_when_the_target_cant_be_stat_ed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode<'a>(&'a Path);
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let (mut app, _store, folder, notes) = app_with_workspace_file("notes.md");
+        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _restore = RestoreMode(folder.path());
+        assert!(folder.path().join("ideas.md").try_exists().is_err());
+
+        assert_emits_problem_code("Couldn't check", || {
+            app.rename_entry_in_workspace(&notes, "ideas.md");
+        });
+    }
+
+    #[test]
+    fn rename_entry_moves_its_recent_files_entry() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        app.recent_files.track(&old);
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+
+        let expected = std::fs::canonicalize(folder.path().join("ideas.md")).unwrap();
+        assert_eq!(app.recent_files.files, vec![expected]);
+    }
+
+    #[test]
+    fn complete_case_only_rename_reports_a_rename_that_didnt_happen() {
+        let old = Path::new("/w/notes.md");
+
+        assert!(complete_case_only_rename(old, Ok(true)));
+        assert!(!complete_case_only_rename(old, Ok(false)));
+        assert!(!complete_case_only_rename(
+            old,
+            Err(std::io::Error::other("listing failed"))
+        ));
+    }
+
+    #[test]
+    fn rename_entry_updates_open_tab_title() {
+        let (mut app, _store, _folder, old) = app_with_workspace_file("notes.md");
+        app.tabs.open_file(&old).unwrap();
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+
+        assert_eq!(app.tabs.active_doc().title, "ideas.md");
+    }
+
+    #[test]
+    fn rename_folder_retargets_open_tab_under_it() {
+        let (mut app, _store) = app_with_workspace();
+        let folder = tempfile::tempdir().unwrap();
+        let docs = folder.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("a.md"), "a").unwrap();
+        app.create_workspace("Folder Rename");
+        app.add_folder_path_to_workspace(folder.path());
+        app.tabs.open_file(&docs.join("a.md")).unwrap();
+
+        app.rename_entry_in_workspace(&docs, "renamed");
+
+        assert_eq!(
+            open_tab_paths(&app),
+            vec![folder.path().join("renamed").join("a.md")],
+        );
+    }
+
+    #[test]
+    fn rename_entry_retargets_tab_opened_by_canonical_path() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        app.tabs
+            .open_file(&std::fs::canonicalize(&old).unwrap())
+            .unwrap();
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+
+        assert_eq!(
+            open_tab_paths(&app),
+            vec![std::fs::canonicalize(folder.path())
+                .unwrap()
+                .join("ideas.md")],
+        );
+    }
+
+    #[test]
+    fn rename_entry_refused_when_target_open_in_tab() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        let target = folder.path().join("ideas.md");
+        std::fs::write(&target, "other").unwrap();
+        app.tabs.open_file(&target).unwrap();
+        app.tabs.open_file(&old).unwrap();
+        std::fs::remove_file(&target).unwrap();
+
+        assert_emits_problem_code("is open in a tab", || {
+            app.rename_entry_in_workspace(&old, "ideas.md");
+        });
+
+        assert!(old.exists(), "a refused rename leaves the file in place");
+        assert_eq!(open_tab_paths(&app), vec![target, old]);
+    }
+
+    #[test]
+    fn rename_entry_refused_when_target_open_in_tab_by_canonical_path() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        let target = folder.path().join("ideas.md");
+        std::fs::write(&target, "other").unwrap();
+        let canonical_target = std::fs::canonicalize(&target).unwrap();
+        app.tabs.open_file(&canonical_target).unwrap();
+        app.tabs.open_file(&old).unwrap();
+        std::fs::remove_file(&target).unwrap();
+
+        assert_emits_problem_code("is open in a tab", || {
+            app.rename_entry_in_workspace(&old, "ideas.md");
+        });
+
+        assert!(old.exists(), "a refused rename leaves the file in place");
+        assert_eq!(open_tab_paths(&app), vec![canonical_target, old]);
+    }
+
+    #[test]
+    fn rename_entry_failure_leaves_open_tab_on_old_path() {
+        let (mut app, _store, folder, old) = app_with_workspace_file("notes.md");
+        std::fs::write(folder.path().join("ideas.md"), "taken").unwrap();
+        app.tabs.open_file(&old).unwrap();
+
+        app.rename_entry_in_workspace(&old, "ideas.md");
+
+        assert_eq!(open_tab_paths(&app), vec![old]);
+    }
+
+    #[test]
+    fn rebased_path_equal_path_returns_new_without_trailing_separator() {
+        let rebased = rebased_path(
+            Path::new("/ws/notes.md"),
+            Path::new("/ws/notes.md"),
+            Path::new("/ws/ideas.md"),
+        );
+
+        assert_eq!(rebased.unwrap().as_os_str(), OsStr::new("/ws/ideas.md"));
+    }
+
+    #[test]
+    fn rebased_path_child_is_rejoined_under_new() {
+        let rebased = rebased_path(
+            Path::new("/ws/docs/a.md"),
+            Path::new("/ws/docs"),
+            Path::new("/ws/renamed"),
+        );
+
+        assert_eq!(rebased, Some(Path::new("/ws/renamed").join("a.md")));
+    }
+
+    #[test]
+    fn rebased_path_sibling_sharing_a_name_prefix_is_unaffected() {
+        let rebased = rebased_path(
+            Path::new("/ws/notes.md.bak"),
+            Path::new("/ws/notes.md"),
+            Path::new("/ws/ideas.md"),
+        );
+
+        assert_eq!(rebased, None);
+    }
+
+    #[test]
+    fn rebased_path_unrelated_path_is_unaffected() {
+        let rebased = rebased_path(
+            Path::new("/other/a.md"),
+            Path::new("/ws/notes.md"),
+            Path::new("/ws/ideas.md"),
+        );
+
+        assert_eq!(rebased, None);
+    }
+
+    #[test]
+    fn canonical_rename_pair_joins_names_onto_canonical_parent() {
+        let pair = canonical_rename_pair(
+            Path::new("/raw"),
+            Ok(PathBuf::from("/canon")),
+            OsStr::new("notes.md"),
+            "ideas.md",
+        );
+
+        assert_eq!(
+            pair,
+            (
+                Path::new("/canon").join("notes.md"),
+                Path::new("/canon").join("ideas.md"),
+            ),
+        );
+    }
+
+    #[test]
+    fn canonical_rename_pair_falls_back_to_raw_parent_on_error() {
+        let pair = canonical_rename_pair(
+            Path::new("/raw"),
+            Err(std::io::Error::other("canonicalize failed")),
+            OsStr::new("notes.md"),
+            "ideas.md",
+        );
+
+        assert_eq!(
+            pair,
+            (
+                Path::new("/raw").join("notes.md"),
+                Path::new("/raw").join("ideas.md"),
+            ),
         );
     }
 

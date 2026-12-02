@@ -466,9 +466,7 @@ impl WorkspaceSidebar {
         if response.lost_focus() {
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 if let Some(id) = &self.workspace_id {
-                    let new_name = buf.clone();
-                    *action = SidebarAction::RenameWorkspace(id.clone(), new_name.clone());
-                    self.workspace_name.clone_from(&new_name);
+                    *action = SidebarAction::RenameWorkspace(id.clone(), buf.clone());
                 }
                 self.rename_just_confirmed = true;
             }
@@ -1628,6 +1626,7 @@ fn file_icon(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     #[test]
     fn test_inline_entry_outcome_variants_distinct() {
@@ -2305,7 +2304,7 @@ mod tests {
         let mut chevron_clicked = false;
         let mut row_clicked = false;
         let mut frame = |events: Vec<egui::Event>| {
-            let _ = ctx.run_ui(row_input(events), |ui| {
+            run_headless(&ctx, row_input(events), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let spec = TreeRowSpec {
                     depth: 0,
@@ -2383,7 +2382,7 @@ mod tests {
         register_semibold_alias(&ctx);
         let (chrome_theme, metrics) = test_chrome_and_metrics();
         let frame = |events: Vec<egui::Event>, sidebar: &mut WorkspaceSidebar| {
-            let _ = ctx.run_ui(row_input(events), |ui| {
+            run_headless(&ctx, row_input(events), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let mut action = SidebarAction::None;
                 sidebar.render_tree(ui, &chrome_theme, &metrics, &mut action);
@@ -2445,10 +2444,10 @@ mod tests {
         register_semibold_alias(&ctx);
         let (chrome_theme, metrics) = test_chrome_and_metrics();
         let mut content_width = 0.0f32;
-        let _ = ctx.run_ui(row_input(Vec::new()), |ui| {
+        run_headless(&ctx, row_input(Vec::new()), |ui| {
             egui::Panel::left("test_sidebar")
                 .default_size(248.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     sidebar.show(ui, &chrome_theme, &metrics);
                     content_width = ui.min_rect().width();
                 });
@@ -2813,7 +2812,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         let mut out = None;
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(&ctx, raw, |ui| {
             out = sidebar.handle_tree_kbd_nav(ui.ctx());
         });
         out
@@ -3045,5 +3044,45 @@ mod tests {
                 .is_some(),
             "control characters must be replaced with U+FFFD"
         );
+    }
+
+    #[test]
+    fn workspace_rename_enter_emits_the_action_and_leaves_the_shown_name() {
+        let mut sidebar = WorkspaceSidebar::new();
+        sidebar.workspace_id = Some("ws-1".to_string());
+        sidebar.workspace_name = "Stored".to_string();
+        sidebar.rename_buffer = Some("Renamed".to_string());
+        let (chrome_theme, metrics) = test_chrome_and_metrics();
+        let mut fonts_ready = false;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(300.0, 400.0))
+            .build_ui_state(
+                move |ui, state: &mut (WorkspaceSidebar, Option<SidebarAction>)| {
+                    if !fonts_ready {
+                        register_semibold_alias(ui.ctx());
+                        fonts_ready = true;
+                        return;
+                    }
+                    let action = state.0.show(ui, &chrome_theme, &metrics);
+                    if action != SidebarAction::None {
+                        state.1 = Some(action);
+                    }
+                },
+                (sidebar, None),
+            );
+        harness.run_steps(3);
+
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+
+        let (sidebar, action) = harness.state();
+        assert_eq!(
+            action,
+            &Some(SidebarAction::RenameWorkspace(
+                "ws-1".to_string(),
+                "Renamed".to_string()
+            ))
+        );
+        assert_eq!(sidebar.workspace_name, "Stored");
     }
 }

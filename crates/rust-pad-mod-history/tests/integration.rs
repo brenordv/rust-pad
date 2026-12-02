@@ -33,8 +33,16 @@ fn test_config(dir: &std::path::Path) -> HistoryConfig {
     }
 }
 
+const TEXT_FINGERPRINT: u64 = 1;
+
 fn new_mgr(doc_id: &str, pl: &Arc<PersistenceLayer>, config: &HistoryConfig) -> UndoManager {
-    UndoManager::load_or_new(doc_id.to_string(), config.clone(), Some(Arc::clone(pl))).unwrap()
+    UndoManager::load_or_new(
+        doc_id.to_string(),
+        config.clone(),
+        Some(Arc::clone(pl)),
+        TEXT_FINGERPRINT,
+    )
+    .unwrap()
 }
 
 // ── Full Workflow ──────────────────────────────────────────────────────
@@ -64,7 +72,7 @@ fn test_full_workflow_record_undo_flush_reload_undo() {
     }
 
     // Phase 3: flush and drop
-    mgr.flush().unwrap();
+    mgr.flush(|| TEXT_FINGERPRINT).unwrap();
     drop(mgr);
 
     // Phase 4: reload from disk
@@ -103,7 +111,7 @@ fn test_multi_document_10_documents_same_database() {
 
     // Flush all
     for mgr in &mut managers {
-        mgr.flush().unwrap();
+        mgr.flush(|| TEXT_FINGERPRINT).unwrap();
     }
 
     // Verify each document has its own history
@@ -135,8 +143,8 @@ fn test_multi_document_delete_one_preserves_others() {
         mgr_b.record(make_op(i, "b", ""));
         mgr_b.force_group_break();
     }
-    mgr_a.flush().unwrap();
-    mgr_b.flush().unwrap();
+    mgr_a.flush(|| TEXT_FINGERPRINT).unwrap();
+    mgr_b.flush(|| TEXT_FINGERPRINT).unwrap();
 
     // Delete doc-a
     mgr_a.delete_history().unwrap();
@@ -164,7 +172,7 @@ fn test_large_edit_100kb_payload() {
 
     mgr.record(make_op(0, &large_text, ""));
     mgr.force_group_break();
-    mgr.flush().unwrap();
+    mgr.flush(|| TEXT_FINGERPRINT).unwrap();
 
     // Reload and verify
     drop(mgr);
@@ -186,7 +194,7 @@ fn test_large_edit_multiple_groups_with_big_deletes() {
         mgr.record(make_op(0, "", &big_delete));
         mgr.force_group_break();
     }
-    mgr.flush().unwrap();
+    mgr.flush(|| TEXT_FINGERPRINT).unwrap();
     drop(mgr);
 
     let mut mgr2 = new_mgr("big-delete", &pl, &config);
@@ -246,7 +254,7 @@ fn test_clear_then_reload_gives_empty_history() {
         mgr.record(make_op(i, "x", ""));
         mgr.force_group_break();
     }
-    mgr.flush().unwrap();
+    mgr.flush(|| TEXT_FINGERPRINT).unwrap();
 
     // Clear should wipe both memory and disk
     mgr.clear().unwrap();
@@ -288,8 +296,7 @@ fn test_spill_and_cold_load_cycle() {
 }
 
 #[test]
-fn test_database_reopen_after_crash_simulation() {
-    // Simulate: write data, drop without flush, reopen
+fn test_reopen_after_crash_following_spill_ignores_unverified_history() {
     let dir = tempfile::tempdir().unwrap();
     let config = HistoryConfig {
         hot_capacity: 3,
@@ -298,27 +305,18 @@ fn test_database_reopen_after_crash_simulation() {
         data_dir: dir.path().to_path_buf(),
     };
     let pl = PersistenceLayer::open(dir.path()).unwrap();
-
     let mut mgr = new_mgr("crash-sim", &pl, &config);
-
-    // Record enough to trigger spill (hot_capacity = 3)
     for i in 0..10 {
         mgr.record(make_op(i, &format!("v{i}"), ""));
         mgr.force_group_break();
     }
-
-    // Spill should have written some groups to disk automatically
-    // Now drop WITHOUT flushing (simulates crash)
     drop(mgr);
     drop(pl);
 
-    // Reopen
     let pl2 = PersistenceLayer::open(dir.path()).unwrap();
     let mgr2 = new_mgr("crash-sim", &pl2, &config);
 
-    // Should recover whatever was spilled (not the hot-only ones)
-    // With hot_capacity=3, after 10 records, at least some should be on disk
-    assert!(mgr2.can_undo());
+    assert!(!mgr2.can_undo());
 }
 
 #[test]
@@ -341,7 +339,7 @@ fn test_interleaved_undo_redo_across_reload() {
     assert!(mgr.can_redo());
 
     // Flush and reload
-    mgr.flush().unwrap();
+    mgr.flush(|| TEXT_FINGERPRINT).unwrap();
     drop(mgr);
 
     let mut mgr2 = new_mgr("interleave", &pl, &config);

@@ -1357,6 +1357,7 @@ fn render_pane_new_tab_button(ui: &mut egui::Ui, style: &TabStyle, actions: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{register_ui_font_aliases, run_headless};
     use egui::{Pos2, Rect};
 
     /// Builds `count` non-overlapping tab rects of width 100 at y=0..32.
@@ -1373,26 +1374,6 @@ mod tests {
             .collect()
     }
 
-    /// Maps the named UI weight families onto the default proportional list
-    /// so tab titles lay out in a bare test context.
-    fn register_ui_font_aliases(ctx: &egui::Context) {
-        let mut fonts = egui::FontDefinitions::default();
-        let proportional = fonts
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
-        for name in [
-            crate::app::FONT_FAMILY_MEDIUM,
-            crate::app::FONT_FAMILY_SEMIBOLD,
-        ] {
-            fonts
-                .families
-                .insert(egui::FontFamily::Name(name.into()), proportional.clone());
-        }
-        ctx.set_fonts(fonts);
-    }
-
     fn strip_screen_input() -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
@@ -1405,7 +1386,7 @@ mod tests {
     #[test]
     fn disable_scroll_edge_fade_zeroes_strength_in_scope_only() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(strip_screen_input(), |ui| {
+        run_headless(&ctx, strip_screen_input(), |ui| {
             let default_strength = ui.spacing().scroll.fade.strength;
             assert!(
                 default_strength > 0.0,
@@ -1432,7 +1413,7 @@ mod tests {
         let ctx = egui::Context::default();
         register_ui_font_aliases(&ctx);
         let frame = |app: &mut App| {
-            let _ = ctx.run_ui(strip_screen_input(), |ui| app.show_tab_bar(ui));
+            run_headless(&ctx, strip_screen_input(), |ui| app.show_tab_bar(ui));
         };
 
         // Settle: the first frame legitimately requests a repaint (the tab
@@ -1485,15 +1466,21 @@ mod tests {
         // initial font/texture setup requests repaints of its own, and the
         // flag reports the PREVIOUS pass.
         for _ in 0..6 {
-            let _ = ctx.run_ui(empty(), |ui| repaint_on_tab_activation(ui.ctx(), false));
+            run_headless(&ctx, empty(), |ui| {
+                repaint_on_tab_activation(ui.ctx(), false)
+            });
         }
         assert!(
             !ctx.requested_repaint_last_pass(),
             "helper must be silent without a detected activation"
         );
         // Detection → exactly this helper's site shows up as the cause.
-        let _ = ctx.run_ui(empty(), |ui| repaint_on_tab_activation(ui.ctx(), true));
-        let _ = ctx.run_ui(empty(), |ui| repaint_on_tab_activation(ui.ctx(), false));
+        run_headless(&ctx, empty(), |ui| {
+            repaint_on_tab_activation(ui.ctx(), true)
+        });
+        run_headless(&ctx, empty(), |ui| {
+            repaint_on_tab_activation(ui.ctx(), false)
+        });
         assert!(ctx.requested_repaint_last_pass());
         assert!(ctx
             .repaint_causes()
@@ -1964,7 +1951,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(&ctx, raw, |ui| {
             let mut out = None;
             // Saved + under a workspace root → all items available.
             tab_copy_path_menu(

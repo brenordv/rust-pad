@@ -1,12 +1,23 @@
 //! Galley render cache for the editor widget.
 //!
-//! Caches egui `Galley` layouts per logical line so that unchanged lines
-//! skip syntax highlighting and text layout on subsequent frames.
+//! Caches egui `Galley` layouts per row, with their pen positions, so that
+//! unchanged rows skip syntax highlighting and text layout on subsequent
+//! frames; the cells of rows drawn on special-character badge cells, so that
+//! looking up such a row's geometry skips copying it; the widest drawn row
+//! seen in the current content version; the link ranges of the last
+//! scanned lines so that an unchanged view skips the link scan; and the
+//! word-wrap map with the char widths it was measured from, so that an
+//! unchanged text and row width skip the wrap.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::Galley;
+
+use super::links::LinkRangeCache;
+use super::row_geometry::{pen_positions, RowFingerprint};
+use super::wrap_map::WrapMap;
+use super::wrap_widths::{GlyphCells, WrapKey};
 
 /// Hash of the active syntect colour theme (e.g. `"base16-eighties.dark"`).
 ///
@@ -25,18 +36,53 @@ pub(crate) struct SyntaxThemeHash(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SyntaxNameHash(pub u64);
 
-/// Cached galley for a single line.
+/// Cached galley for a single row.
 struct CachedGalley {
-    /// Hash of the line content (used to detect changes).
+    /// Hash of the row content (used to detect changes).
     content_hash: u64,
     /// The cached galley.
     galley: Arc<Galley>,
+    /// The pen positions of the galley's first row.
+    pens: Arc<[f32]>,
+    /// The row text the entry was last checked against, or `None` until it
+    /// is checked.
+    verified: Option<RowFingerprint>,
+}
+
+/// The cells of a row drawn on special-character badge cells.
+struct CachedBadgeRow {
+    /// The row text the cells were computed from.
+    fingerprint: RowFingerprint,
+    /// The character cell width the cells were computed with.
+    cell_width: f32,
+    /// The x where each column starts, relative to the row, and the row's
+    /// end.
+    cells: Arc<Vec<f32>>,
+}
+
+/// A row's galley with the pen positions of its first row.
+#[derive(Clone)]
+pub(crate) struct RowEntry {
+    pub(crate) galley: Arc<Galley>,
+    pub(crate) pens: Arc<[f32]>,
+}
+
+impl RowEntry {
+    /// Pairs `galley` with its pen positions.
+    pub(crate) fn new(galley: Arc<Galley>) -> Self {
+        let pens = pen_positions(&galley);
+        Self { galley, pens }
+    }
 }
 
 /// Per-document render cache stored as `Box<dyn Any + Send>` on `Document::render_cache`.
 pub(crate) struct RenderCache {
-    /// Cached galleys keyed by logical line index.
+    /// Cached galleys keyed by row: the logical line unwrapped, the visual
+    /// line wrapped.
     galleys: HashMap<usize, CachedGalley>,
+    /// Badge cells of rows drawn on special-character badge cells, keyed
+    /// like `galleys`. Only filled while special characters are shown.
+    badge_rows: HashMap<usize, CachedBadgeRow>,
     /// Content version when the cache was last validated.
     last_version: u64,
     /// Font size used when galleys were cached (invalidate on zoom change).
@@ -50,26 +96,78 @@ pub(crate) struct RenderCache {
     /// Hash of the active syntax-language name (invalidate when the file
     /// extension changes, e.g. Untitled saved as `*.md`).
     last_syntax_name: SyntaxNameHash,
+    /// Whether special characters were shown when the galleys were cached.
+    /// A row holding a badge char is drawn on badge cells, not as a galley,
+    /// only while they are shown, so a change clears the galleys.
+    last_special_chars: bool,
+    /// A content version and the widest drawn row end measured in it, or
+    /// `None` before the first measurement and after a clear.
+    widest_row: Option<(u64, f32)>,
+    /// The link ranges of the logical lines last scanned with clickable
+    /// links on, or `None` before the first scan. Font, theme and grammar
+    /// changes leave it alone, since link ranges depend only on the text.
+    pub(super) link_ranges: Option<LinkRangeCache>,
+    /// The word-wrap map last built and what it was built for, or `None`
+    /// before the first one. Its key holds everything its rows depend on.
+    wrap_map: Option<(WrapKey, Arc<WrapMap>)>,
+    /// The width each non-ASCII char draws in the editor font, in cells.
+    pub(super) glyph_cells: GlyphCells,
 }
 
 impl RenderCache {
     pub fn new() -> Self {
         Self {
             galleys: HashMap::new(),
+            badge_rows: HashMap::new(),
             last_version: u64::MAX, // force miss on first use
             last_font_size: 0.0,
             last_line_height: 0.0,
             last_syntax_theme: SyntaxThemeHash(0),
             last_syntax_name: SyntaxNameHash(0),
+            last_special_chars: false,
+            widest_row: None,
+            link_ranges: None,
+            wrap_map: None,
+            glyph_cells: GlyphCells::new(),
         }
+    }
+
+    /// Returns the wrap map kept for `key`, or `None` when none is kept or
+    /// the kept one was built for another key.
+    pub(super) fn kept_wrap_map(&self, key: WrapKey) -> Option<Arc<WrapMap>> {
+        self.wrap_map
+            .as_ref()
+            .filter(|(kept, _)| *kept == key)
+            .map(|(_, wrap_map)| Arc::clone(wrap_map))
+    }
+
+    /// Keeps `wrap_map` as the map built for `key`, replacing the one kept.
+    pub(super) fn keep_wrap_map(&mut self, key: WrapKey, wrap_map: Arc<WrapMap>) {
+        self.wrap_map = Some((key, wrap_map));
+    }
+
+    /// The kept wrap map, whatever key it was built for.
+    #[cfg(test)]
+    pub(super) fn wrap_map(&self) -> Option<&Arc<WrapMap>> {
+        self.wrap_map.as_ref().map(|(_, wrap_map)| wrap_map)
+    }
+
+    /// Removes every cached galley, the kept badge cells and the widest
+    /// measured row.
+    fn clear_rows(&mut self) {
+        self.galleys.clear();
+        self.badge_rows.clear();
+        self.widest_row = None;
     }
 
     /// Validates the cache against the current font size, colour theme, and
     /// syntax language.
     ///
     /// Font size, colour theme, and syntax-language changes all require a
-    /// full clear: every galley embeds font metrics, highlight colours, and
-    /// the per-token colouring produced by the active language definition.
+    /// full clear of the galleys, their checked row texts, the kept badge
+    /// cells and the widest measured row: every galley embeds font metrics,
+    /// highlight colours, and the per-token colouring produced by the active
+    /// language definition, and badge cells follow the font's cell width.
     /// Content version changes do **not** clear the cache: per-line content
     /// hashes in [`get`] already handle correctness by returning `None` when
     /// a line's content has changed.
@@ -83,18 +181,18 @@ impl RenderCache {
     ) {
         // Font size change: must clear everything (galleys are font-dependent).
         if (self.last_font_size - font_size).abs() > f32::EPSILON {
-            self.galleys.clear();
+            self.clear_rows();
             self.last_font_size = font_size;
         }
         // Line-height change (theme switch at constant font size): clear so
         // rows lay out with the new metrics instead of stale cached ones.
         if (self.last_line_height - line_height).abs() > f32::EPSILON {
-            self.galleys.clear();
+            self.clear_rows();
             self.last_line_height = line_height;
         }
         // Syntax theme change: must clear everything (galleys embed highlight colors).
         if self.last_syntax_theme != syntax_theme {
-            self.galleys.clear();
+            self.clear_rows();
             self.last_syntax_theme = syntax_theme;
         }
         // Syntax-language change (e.g. Untitled saved as *.md): clear so
@@ -107,26 +205,119 @@ impl RenderCache {
                 self.last_syntax_name.0,
                 syntax_name.0
             );
-            self.galleys.clear();
+            self.clear_rows();
             self.last_syntax_name = syntax_name;
         }
         // Version change: do NOT clear. Per-line content hashes handle correctness.
         self.last_version = version;
     }
 
+    /// Records whether special characters are shown, and clears the galleys,
+    /// their checked row texts, the kept badge cells and the widest measured
+    /// row when that differs from what the cache was filled under, in either
+    /// direction.
+    pub(super) fn validate_badge_mode(&mut self, show_special_chars: bool) {
+        if self.last_special_chars != show_special_chars {
+            self.clear_rows();
+            self.last_special_chars = show_special_chars;
+        }
+    }
+
     /// Looks up a cached galley for a line.
-    pub fn get(&self, line_idx: usize, content_hash: u64) -> Option<Arc<Galley>> {
+    pub fn get(&self, line_idx: usize, content_hash: u64) -> Option<RowEntry> {
         self.galleys.get(&line_idx).and_then(|entry| {
             if entry.content_hash == content_hash {
-                Some(Arc::clone(&entry.galley))
+                Some(entry.row_entry())
             } else {
                 None
             }
         })
     }
 
-    /// Removes cached entries whose line index falls outside the visible
-    /// range extended by `margin` lines on each side.
+    /// Records that the entry under `line_idx` holds the galley of the row
+    /// text `fingerprint` names. Does nothing when there is no entry.
+    pub(super) fn verify(&mut self, line_idx: usize, fingerprint: RowFingerprint) {
+        if let Some(entry) = self.galleys.get_mut(&line_idx) {
+            entry.verified = Some(fingerprint);
+        }
+    }
+
+    /// Looks up the entry under `line_idx` when it was last checked against
+    /// the row text `fingerprint` names.
+    pub(super) fn get_verified(
+        &self,
+        line_idx: usize,
+        fingerprint: RowFingerprint,
+    ) -> Option<RowEntry> {
+        self.galleys
+            .get(&line_idx)
+            .filter(|entry| entry.verified == Some(fingerprint))
+            .map(CachedGalley::row_entry)
+    }
+
+    /// Keeps `cells`, the badge cells of the row text `fingerprint` names
+    /// computed at `cell_width`, under `line_idx`, replacing whatever was
+    /// kept there.
+    pub(super) fn insert_badge_row(
+        &mut self,
+        line_idx: usize,
+        fingerprint: RowFingerprint,
+        cell_width: f32,
+        cells: Arc<Vec<f32>>,
+    ) {
+        self.badge_rows.insert(
+            line_idx,
+            CachedBadgeRow {
+                fingerprint,
+                cell_width,
+                cells,
+            },
+        );
+    }
+
+    /// Looks up the badge cells kept under `line_idx` for the row text
+    /// `fingerprint` names at `cell_width`.
+    ///
+    /// The cells can hold one more value than the fingerprint's char range
+    /// (an unwrapped row's range leaves out a `'\r'` its text keeps), so they
+    /// are read only through the row geometry's column and x mappings, which
+    /// never index past the last cell.
+    pub(super) fn get_badge_row(
+        &self,
+        line_idx: usize,
+        fingerprint: RowFingerprint,
+        cell_width: f32,
+    ) -> Option<Arc<Vec<f32>>> {
+        self.badge_rows
+            .get(&line_idx)
+            .filter(|row| {
+                row.fingerprint == fingerprint && row.cell_width.to_bits() == cell_width.to_bits()
+            })
+            .map(|row| Arc::clone(&row.cells))
+    }
+
+    /// Returns the widest drawn row end kept, whatever content version it
+    /// was measured in, or `None` when none is kept.
+    pub(super) fn widest_row(&self) -> Option<f32> {
+        self.widest_row.map(|(_, width)| width)
+    }
+
+    /// Keeps `width` as the widest drawn row end for content version
+    /// `version`: the larger of it and the width kept for that version, or
+    /// `width` alone when the kept width belongs to another version or none
+    /// is kept. Returns whether the kept width changed.
+    pub(super) fn merge_widest_row(&mut self, version: u64, width: f32) -> bool {
+        let previous = self.widest_row();
+        let merged = match self.widest_row {
+            Some((kept_version, kept)) if kept_version == version => kept.max(width),
+            Some(_) | None => width,
+        };
+        self.widest_row = Some((version, merged));
+        previous.map(f32::to_bits) != Some(merged.to_bits())
+    }
+
+    /// Removes cached galleys and kept badge cells whose line index falls
+    /// outside the visible range extended by `margin` lines on each side.
     ///
     /// Call once per frame after rendering to bound memory usage when the
     /// cache is no longer cleared on every content-version change.
@@ -135,17 +326,33 @@ impl RenderCache {
         let hi = last_visible.saturating_add(margin);
         self.galleys
             .retain(|&line_idx, _| line_idx >= lo && line_idx <= hi);
+        self.badge_rows
+            .retain(|&line_idx, _| line_idx >= lo && line_idx <= hi);
     }
 
-    /// Stores a galley in the cache.
-    pub fn insert(&mut self, line_idx: usize, content_hash: u64, galley: Arc<Galley>) {
+    /// Stores a galley in the cache with its pen positions, not yet checked
+    /// against any row text, and returns it.
+    pub fn insert(&mut self, line_idx: usize, content_hash: u64, galley: Arc<Galley>) -> RowEntry {
+        let entry = RowEntry::new(galley);
         self.galleys.insert(
             line_idx,
             CachedGalley {
                 content_hash,
-                galley,
+                galley: Arc::clone(&entry.galley),
+                pens: Arc::clone(&entry.pens),
+                verified: None,
             },
         );
+        entry
+    }
+}
+
+impl CachedGalley {
+    fn row_entry(&self) -> RowEntry {
+        RowEntry {
+            galley: Arc::clone(&self.galley),
+            pens: Arc::clone(&self.pens),
+        }
     }
 }
 
@@ -182,6 +389,7 @@ pub(crate) fn hash_str(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::run_headless;
 
     // ── hash_str ───────────────────────────────────────────────────
 
@@ -235,7 +443,7 @@ mod tests {
     fn test_galley() -> Arc<Galley> {
         let ctx = egui::Context::default();
         // Must call run() once to initialize fonts
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        run_headless(&ctx, egui::RawInput::default(), |_| {});
         ctx.fonts_mut(|fonts| {
             let job = egui::text::LayoutJob::simple_singleline(
                 "test".to_string(),
@@ -518,5 +726,197 @@ mod tests {
         let mut cache = RenderCache::new();
         cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
         cache.prune(0, 10, 50); // should not panic
+    }
+
+    // ── widest_row ────────────────────────────────────────────────
+
+    const WIDEST: f32 = 120.0;
+
+    fn cache_with_widest_row() -> RenderCache {
+        let mut cache = RenderCache::new();
+        cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+        cache.validate_badge_mode(false);
+        cache.insert(0, 42, test_galley());
+        cache.merge_widest_row(1, WIDEST);
+        cache
+    }
+
+    fn kept_width_is(cache: &RenderCache, width: f32) -> bool {
+        cache
+            .widest_row()
+            .is_some_and(|kept| (kept - width).abs() < f32::EPSILON)
+    }
+
+    #[test]
+    fn merge_widest_row_keeps_the_larger_width_within_one_version() {
+        let mut cache = RenderCache::new();
+
+        let first = cache.merge_widest_row(1, 10.0);
+        let narrower = cache.merge_widest_row(1, 5.0);
+
+        assert_eq!((first, narrower), (true, false));
+        assert!(kept_width_is(&cache, 10.0));
+    }
+
+    #[test]
+    fn merge_widest_row_replaces_the_width_on_a_new_content_version() {
+        let mut cache = RenderCache::new();
+        cache.merge_widest_row(1, 10.0);
+
+        let changed = cache.merge_widest_row(2, 5.0);
+
+        assert!(changed);
+        assert!(kept_width_is(&cache, 5.0));
+    }
+
+    #[test]
+    fn validate_with_unchanged_settings_keeps_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(2, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+        cache.validate_badge_mode(false);
+
+        assert!(kept_width_is(&cache, WIDEST));
+        assert!(cache.get(0, 42).is_some());
+    }
+
+    #[test]
+    fn validate_font_size_change_clears_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(1, 16.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+
+        assert_eq!(cache.widest_row(), None);
+    }
+
+    #[test]
+    fn validate_line_height_change_clears_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(1, 14.0, 22.4, SyntaxThemeHash(0), SyntaxNameHash(0));
+
+        assert_eq!(cache.widest_row(), None);
+    }
+
+    #[test]
+    fn validate_syntax_theme_change_clears_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(1, 14.0, 19.6, SyntaxThemeHash(7), SyntaxNameHash(0));
+
+        assert_eq!(cache.widest_row(), None);
+    }
+
+    #[test]
+    fn validate_syntax_name_change_clears_the_widest_row() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(7));
+
+        assert_eq!(cache.widest_row(), None);
+    }
+
+    #[test]
+    fn validate_badge_mode_change_clears_the_rows_and_the_widest_row_both_ways() {
+        let mut cache = cache_with_widest_row();
+
+        cache.validate_badge_mode(true);
+        let after_on = (cache.widest_row(), cache.get(0, 42).is_none());
+        cache.insert(0, 42, test_galley());
+        cache.merge_widest_row(1, WIDEST);
+        cache.validate_badge_mode(false);
+        let after_off = (cache.widest_row(), cache.get(0, 42).is_none());
+
+        assert_eq!(after_on, (None, true));
+        assert_eq!(after_off, (None, true));
+    }
+
+    // ── badge rows ────────────────────────────────────────────────
+
+    const CELL: f32 = 8.0;
+
+    fn fingerprint(content_version: u64) -> RowFingerprint {
+        RowFingerprint {
+            content_version,
+            char_start: 0,
+            char_end: 2,
+        }
+    }
+
+    fn badge_cells() -> Arc<Vec<f32>> {
+        Arc::new(vec![0.0, CELL, 2.0 * CELL])
+    }
+
+    fn cache_with_badge_row(cells: &Arc<Vec<f32>>) -> RenderCache {
+        let mut cache = RenderCache::new();
+        cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+        cache.validate_badge_mode(true);
+        cache.insert_badge_row(0, fingerprint(1), CELL, Arc::clone(cells));
+        cache
+    }
+
+    #[test]
+    fn badge_row_is_returned_only_for_the_fingerprint_and_cell_width_it_was_kept_for() {
+        let cells = badge_cells();
+        let cache = cache_with_badge_row(&cells);
+
+        let kept = cache.get_badge_row(0, fingerprint(1), CELL);
+        let misses = [
+            cache.get_badge_row(0, fingerprint(2), CELL),
+            cache.get_badge_row(0, fingerprint(1), CELL + 0.5),
+            cache.get_badge_row(1, fingerprint(1), CELL),
+        ];
+
+        assert!(kept.is_some_and(|kept| Arc::ptr_eq(&kept, &cells)));
+        assert!(misses.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn every_clear_trigger_drops_the_badge_rows() {
+        let cells = badge_cells();
+        let triggers: [fn(&mut RenderCache); 5] = [
+            |cache| cache.validate(1, 16.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0)),
+            |cache| cache.validate(1, 14.0, 22.4, SyntaxThemeHash(0), SyntaxNameHash(0)),
+            |cache| cache.validate(1, 14.0, 19.6, SyntaxThemeHash(7), SyntaxNameHash(0)),
+            |cache| cache.validate(1, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(7)),
+            |cache| cache.validate_badge_mode(false),
+        ];
+
+        let kept = triggers.map(|trigger| {
+            let mut cache = cache_with_badge_row(&cells);
+            trigger(&mut cache);
+            cache.get_badge_row(0, fingerprint(1), CELL).is_some()
+        });
+
+        assert_eq!(kept, [false; 5]);
+    }
+
+    #[test]
+    fn validate_with_unchanged_settings_keeps_the_badge_rows() {
+        let mut cache = cache_with_badge_row(&badge_cells());
+
+        cache.validate(2, 14.0, 19.6, SyntaxThemeHash(0), SyntaxNameHash(0));
+        cache.validate_badge_mode(true);
+
+        assert!(cache.get_badge_row(0, fingerprint(1), CELL).is_some());
+    }
+
+    #[test]
+    fn prune_drops_badge_rows_outside_the_range() {
+        let cells = badge_cells();
+        let mut cache = RenderCache::new();
+        cache.insert_badge_row(39, fingerprint(1), CELL, Arc::clone(&cells));
+        cache.insert_badge_row(40, fingerprint(1), CELL, Arc::clone(&cells));
+        cache.insert_badge_row(70, fingerprint(1), CELL, Arc::clone(&cells));
+        cache.insert_badge_row(71, fingerprint(1), CELL, Arc::clone(&cells));
+
+        cache.prune(50, 60, 10);
+
+        let kept = [39, 40, 70, 71].map(|line_idx| {
+            cache
+                .get_badge_row(line_idx, fingerprint(1), CELL)
+                .is_some()
+        });
+        assert_eq!(kept, [false, true, true, false]);
     }
 }

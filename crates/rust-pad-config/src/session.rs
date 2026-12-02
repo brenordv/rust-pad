@@ -140,8 +140,16 @@ impl SessionStore {
     /// Creates the parent directory if it does not exist.
     pub fn open(path: &Path) -> Result<Self> {
         let db = open_or_create_db(path, "session")?;
+        Self::from_database(db)
+    }
 
-        // Create the tables if they don't exist yet.
+    /// Wraps an open database as a session store, creating the session
+    /// tables if they don't exist yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tables cannot be created.
+    pub fn from_database(db: Database) -> Result<Self> {
         let write_txn = db
             .begin_write()
             .context("Failed to begin initial session write transaction")?;
@@ -198,8 +206,9 @@ impl SessionStore {
             let stale: Vec<String> = content_table
                 .iter()
                 .context("Failed to iterate session_content")?
-                .filter_map(|entry| entry.ok().map(|(k, _)| k.value().to_string()))
-                .collect();
+                .map(|entry| entry.map(|(k, _)| k.value().to_string()))
+                .collect::<std::result::Result<_, _>>()
+                .context("Failed to read session_content entry")?;
             for key in &stale {
                 content_table
                     .remove(key.as_str())

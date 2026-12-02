@@ -8,7 +8,7 @@
 mod io;
 mod multi_cursor;
 
-pub use io::validate_file_size;
+pub use io::{file_is_gone, validate_file_size, ExistingSave, ExternalChange, Recreate};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -171,6 +171,11 @@ pub struct Document {
     pub live_monitoring: bool,
     /// Last known file modification time, for change detection.
     pub last_known_mtime: Option<std::time::SystemTime>,
+    /// Permission bits (the Unix mode's `0o777` part) of the file at
+    /// `file_path`, as last recorded by [`Document::record_file_state`];
+    /// `None` when they couldn't be read, and always on Windows, which keeps
+    /// no such bits.
+    pub last_known_mode: Option<u32>,
     /// Monotonic instant of the app's own most recent write to this file.
     ///
     /// Set when a save is dispatched and again when it is acknowledged. The
@@ -179,9 +184,9 @@ pub struct Document {
     /// settled until the writing handle closes, so a later poll can read a
     /// higher mtime than the one recorded right after the write.
     pub last_self_write: Option<std::time::Instant>,
-    /// Whether an external file change has been detected but not yet acted on.
-    /// When true, the UI shows a prompt asking the user to reload or keep.
-    pub external_change_detected: bool,
+    /// A change to the file on disk that the user hasn't answered yet. While
+    /// it is `Some`, the UI asks about it when the document's tab is active.
+    pub external_change: Option<ExternalChange>,
     /// Monotonically increasing version counter, bumped on every buffer mutation.
     /// Used by UI caches (wrap map, occurrence highlights, etc.) to detect changes
     /// without comparing content.
@@ -269,8 +274,9 @@ impl Document {
             last_saved_at: None,
             live_monitoring: false,
             last_known_mtime: None,
+            last_known_mode: None,
             last_self_write: None,
-            external_change_detected: false,
+            external_change: None,
             content_version: 0,
             cached_max_line_chars: None,
             cached_occurrences: None,

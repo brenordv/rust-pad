@@ -1,9 +1,17 @@
 /// Application configuration: load, save, merge, and sanitize.
-use std::path::PathBuf;
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::theme::{all_builtin_themes, ThemeDefinition};
+
+/// Default for [`AppConfig::max_zoom_level`].
+const DEFAULT_MAX_ZOOM_LEVEL: f32 = 15.0;
 
 /// When to remove dead (non-existent) files from the recent files list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -14,7 +22,7 @@ pub enum RecentFilesCleanup {
     Both,
 }
 
-/// Persisted window geometry, captured on exit and restored at startup.
+/// Persisted window geometry, saved with the settings and restored at startup.
 ///
 /// The monitor size at save time is recorded so the restore path can tell
 /// whether the saved position still lands on a visible screen.
@@ -99,17 +107,143 @@ impl WindowGeometry {
 /// instead of silently running on defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigLoadReport {
-    /// The config file existed but could not be parsed; carries the error text.
+    /// The config file was read but couldn't be parsed; carries the error text.
     pub parse_error: Option<String>,
-    /// The broken config file could not be moved aside; saving must be
-    /// suppressed so the original is never overwritten.
+    /// The config file exists but couldn't be read (a permission or sharing
+    /// error); carries the error text. It was left in place, the defaults are
+    /// in use, and `save_blocked` is set. Never set together with
+    /// `parse_error`.
+    pub read_error: Option<String>,
+    /// The config file was left in place, unreadable, or unparsable and not
+    /// moved aside (the move failed or the settings lock couldn't be taken).
+    /// This session runs on defaults, so it must not save: its settings would
+    /// replace the file's.
     pub save_blocked: bool,
     /// A `current_theme` value that was reset to "System" by sanitize.
     pub theme_reset: Option<String>,
 }
 
+impl ConfigLoadReport {
+    /// The report for a config file that was read but couldn't be parsed.
+    fn unparsable(error: &serde_json::Error, save_blocked: bool) -> Self {
+        Self {
+            parse_error: Some(format!("parse failed: {error}")),
+            save_blocked,
+            ..Self::default()
+        }
+    }
+
+    /// The report for a config file that couldn't be read and was left in
+    /// place.
+    fn unreadable(error: &io::Error) -> Self {
+        Self {
+            read_error: Some(error.to_string()),
+            save_blocked: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// What a settings save did with the settings file it found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsSaveOutcome {
+    /// The settings were saved.
+    Saved,
+    /// The settings file couldn't be parsed, so it was moved to `backup` and
+    /// the settings were saved whole in its place. `parse_error` is the
+    /// parser's message.
+    MovedAside {
+        backup: PathBuf,
+        parse_error: String,
+    },
+}
+
+/// Context on a failed settings save: the settings file couldn't be parsed
+/// and was moved to `backup`, then writing the settings failed, so no
+/// settings file exists. Found with `anyhow::Error::downcast_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsMovedAsideUnsaved {
+    /// Where the unparsable settings file was moved.
+    pub backup: PathBuf,
+    /// The parser's message for the unparsable settings file.
+    pub parse_error: String,
+}
+
+impl fmt::Display for SettingsMovedAsideUnsaved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "The unparsable settings file was moved to {}, but the settings couldn't be written",
+            self.backup.display()
+        )
+    }
+}
+
+/// What reading the settings file found.
+enum SettingsFileRead {
+    /// No file at the path, or a parent of the path is a file.
+    Missing,
+    /// The file exists but couldn't be read. Such a file is never moved
+    /// aside: its content is unknown.
+    Unreadable(io::Error),
+    /// The file was read but isn't valid settings JSON (invalid UTF-8
+    /// included).
+    Unparsable(serde_json::Error),
+    /// The file's settings as parsed, not yet normalized. Boxed because
+    /// `AppConfig` is much larger than the other variants.
+    Parsed(Box<AppConfig>),
+}
+
+/// Reads and parses the settings file at `path`.
+fn read_settings_file(path: &Path) -> SettingsFileRead {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return match e.kind() {
+                // A path under a regular file fails `NotFound` on Windows and
+                // `NotADirectory` on Unix; either way there is no settings file.
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => SettingsFileRead::Missing,
+                _ => SettingsFileRead::Unreadable(e),
+            };
+        }
+    };
+    match serde_json::from_slice::<AppConfig>(&bytes) {
+        Ok(config) => SettingsFileRead::Parsed(Box::new(config)),
+        Err(e) => SettingsFileRead::Unparsable(e),
+    }
+}
+
+/// The settings file at a path with changed settings merged over it, or why
+/// there is nothing to merge over.
+enum FileMerge {
+    /// There is no settings file.
+    NoFile,
+    /// The settings file couldn't be parsed and was moved to `backup`.
+    MovedAside {
+        backup: PathBuf,
+        parse_error: String,
+    },
+    /// The file's settings with the changed settings applied. Boxed because
+    /// `AppConfig` is much larger than the other variants.
+    Merged(Box<AppConfig>),
+}
+
+/// The name an unparsable settings file at `path` is moved to: `<path>.bak`.
+fn backup_path(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(".bak");
+    PathBuf::from(backup)
+}
+
+/// The lock file guarding the settings file at `path`: `<path>.lock`.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
 /// Top-level application configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub current_theme: String,
@@ -118,6 +252,9 @@ pub struct AppConfig {
     pub word_wrap: bool,
     pub show_special_chars: bool,
     pub show_line_numbers: bool,
+    /// Whether `http://` and `https://` links in the editor are underlined and
+    /// open in the system's default handler on Ctrl+Click (Cmd+Click on macOS).
+    pub clickable_links: bool,
     /// Whether the breadcrumb strip above the editor is shown.
     pub show_breadcrumb: bool,
     pub restore_open_files: bool,
@@ -179,6 +316,9 @@ pub struct AppConfig {
     pub workspace_sidebar_width: f32,
     /// Whether hidden files/folders (names starting with `.`) are shown in the workspace tree.
     pub show_hidden_files: bool,
+    /// Whether a new launch hands its files and `--new-file` text to the
+    /// running window instead of opening its own window.
+    pub single_instance: bool,
     /// Window position/size from the last session; `None` until first saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_geometry: Option<WindowGeometry>,
@@ -190,10 +330,11 @@ impl Default for AppConfig {
         Self {
             current_theme: "System".to_string(),
             current_zoom_level: 1.0,
-            max_zoom_level: 15.0,
+            max_zoom_level: DEFAULT_MAX_ZOOM_LEVEL,
             word_wrap: false,
             show_special_chars: false,
             show_line_numbers: true,
+            clickable_links: false,
             show_breadcrumb: true,
             restore_open_files: true,
             show_full_path_in_title: true,
@@ -219,6 +360,7 @@ impl Default for AppConfig {
             workspace_sidebar_visible: false,
             workspace_sidebar_width: 250.0,
             show_hidden_files: false,
+            single_instance: false,
             window_geometry: None,
             themes: all_builtin_themes(),
         }
@@ -234,8 +376,9 @@ impl AppConfig {
         crate::paths::config_file_path()
     }
 
-    /// Loads config from `path`, creating a default file if it doesn't exist.
-    /// Returns defaults on any error (missing file, parse error, etc.).
+    /// Loads config from `path`, creating a default file if it doesn't exist
+    /// and the settings lock can be taken. Returns defaults on any error
+    /// (missing file, parse error, etc.).
     pub fn load_or_create(path: &std::path::Path) -> Self {
         Self::load_or_create_with_report(path).0
     }
@@ -251,49 +394,121 @@ impl AppConfig {
         config.window_geometry.filter(WindowGeometry::is_plausible)
     }
 
+    /// Reads only the `single_instance` setting from `path`, as a pure read
+    /// like [`peek_window_geometry`](Self::peek_window_geometry). Returns
+    /// `false` when the file is missing, unreadable, or unparsable, or lacks
+    /// the field.
+    pub fn peek_single_instance(path: &std::path::Path) -> bool {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .is_some_and(|config| config.single_instance)
+    }
+
     /// Loads config from `path` like [`load_or_create`](Self::load_or_create),
     /// additionally reporting anything that degraded so the caller can surface
     /// it to the user.
     ///
-    /// On a parse failure the broken file is moved aside to `<path>.bak`
-    /// (replacing any older backup) so a later save can't destroy it. If that
-    /// move fails, the report carries `save_blocked` and the caller must not
-    /// save the config for the rest of the session.
+    /// A valid file is read without the settings lock. Creating the default
+    /// file and moving an unparsable file aside to `<path>.bak` (replacing any
+    /// older backup) happen under the lock on `<path>.lock`, after reading the
+    /// file again under it, so a launch never overwrites or moves a file
+    /// another window just saved. A file that can't be read is never moved
+    /// aside: the report carries `read_error` and `save_blocked`. When the
+    /// lock can't be taken, no settings file is created and an unparsable one
+    /// is left in place with `save_blocked`; so is one whose move fails. With
+    /// `save_blocked`, the caller must not save the config for the rest of
+    /// the session.
     pub fn load_or_create_with_report(path: &std::path::Path) -> (Self, ConfigLoadReport) {
-        let mut report = ConfigLoadReport::default();
-        if !path.exists() {
-            let config = Self::default();
-            if let Err(e) = config.save(path) {
-                tracing::warn!("Failed to create default config at {}: {e}", path.display());
-            }
-            return (config, report);
-        }
-
-        let parse_result = std::fs::read_to_string(path)
-            .map_err(|e| format!("read failed: {e}"))
-            .and_then(|contents| {
-                serde_json::from_str::<AppConfig>(&contents)
-                    .map_err(|e| format!("parse failed: {e}"))
-            });
-
-        match parse_result {
-            Ok(mut config) => {
-                // Merge before sanitizing: a `current_theme` naming a builtin
-                // that isn't in the serialized vec yet (e.g. after an upgrade
-                // that added themes) must survive the unknown-name reset.
-                config.with_builtins_merged();
-                report.theme_reset = config.sanitize();
-                (config, report)
-            }
+        let first_read = match read_settings_file(path) {
+            SettingsFileRead::Parsed(config) => return Self::normalized_load(*config),
+            first_read @ (SettingsFileRead::Missing
+            | SettingsFileRead::Unreadable(_)
+            | SettingsFileRead::Unparsable(_)) => first_read,
+        };
+        let _lock = match Self::lock_for_writing(path) {
+            Ok(lock) => lock,
             Err(e) => {
-                tracing::warn!("Failed to load config at {}: {e}", path.display());
-                report.parse_error = Some(e);
-                report.save_blocked = !Self::backup_broken_file(path);
-                let mut config = Self::default();
-                config.sanitize();
-                (config, report)
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %format!("{e:#}"),
+                    "Couldn't lock the settings file; it was loaded without creating or repairing it"
+                );
+                return Self::load_without_lock(first_read);
+            }
+        };
+        match read_settings_file(path) {
+            SettingsFileRead::Parsed(config) => Self::normalized_load(*config),
+            SettingsFileRead::Missing => {
+                let config = Self::default();
+                // Best-effort: the defaults are in use either way, and the
+                // next settings save writes the file.
+                if let Err(e) = config.save(path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "Couldn't create the default settings file"
+                    );
+                }
+                (config, ConfigLoadReport::default())
+            }
+            SettingsFileRead::Unparsable(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Couldn't parse the settings file"
+                );
+                let save_blocked = !Self::backup_broken_file(path);
+                Self::defaults_after_bad_file(ConfigLoadReport::unparsable(&e, save_blocked))
+            }
+            SettingsFileRead::Unreadable(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Couldn't read the settings file; left it in place and blocked saving"
+                );
+                Self::defaults_after_bad_file(ConfigLoadReport::unreadable(&e))
             }
         }
+    }
+
+    /// What a load returns when the settings lock couldn't be taken:
+    /// `first_read` acted on without writing anything.
+    fn load_without_lock(first_read: SettingsFileRead) -> (Self, ConfigLoadReport) {
+        match first_read {
+            SettingsFileRead::Parsed(config) => Self::normalized_load(*config),
+            // Best-effort: the first settings save creates the file under the
+            // lock, and a failing save is reported in Help > Problems.
+            SettingsFileRead::Missing => (Self::default(), ConfigLoadReport::default()),
+            SettingsFileRead::Unparsable(e) => {
+                Self::defaults_after_bad_file(ConfigLoadReport::unparsable(&e, true))
+            }
+            SettingsFileRead::Unreadable(e) => {
+                Self::defaults_after_bad_file(ConfigLoadReport::unreadable(&e))
+            }
+        }
+    }
+
+    /// A parsed config made ready for use, with its load report.
+    fn normalized_load(mut config: Self) -> (Self, ConfigLoadReport) {
+        // Merge before sanitizing: a `current_theme` naming a builtin
+        // that isn't in the serialized vec yet (e.g. after an upgrade
+        // that added themes) must survive the unknown-name reset.
+        config.with_builtins_merged();
+        let theme_reset = config.sanitize();
+        let report = ConfigLoadReport {
+            theme_reset,
+            ..ConfigLoadReport::default()
+        };
+        (config, report)
+    }
+
+    /// The sanitized defaults a load returns in place of a settings file it
+    /// couldn't use, with `report`.
+    fn defaults_after_bad_file(report: ConfigLoadReport) -> (Self, ConfigLoadReport) {
+        let mut config = Self::default();
+        config.sanitize();
+        (config, report)
     }
 
     /// Moves an unparsable config file to `<path>.bak`, deleting any stale
@@ -301,9 +516,7 @@ impl AppConfig {
     /// Returns `false` when the file could not be moved aside; the caller
     /// must then refuse to save over it.
     fn backup_broken_file(path: &std::path::Path) -> bool {
-        let mut backup = path.as_os_str().to_owned();
-        backup.push(".bak");
-        let backup = PathBuf::from(backup);
+        let backup = backup_path(path);
         if backup.exists() {
             if let Err(e) = std::fs::remove_file(&backup) {
                 tracing::warn!("Failed to remove stale backup {}: {e}", backup.display());
@@ -321,8 +534,9 @@ impl AppConfig {
             }
             Err(e) => {
                 tracing::warn!(
-                    "Failed to move unparsable config {} aside: {e}; config saving disabled",
-                    path.display()
+                    path = %path.display(),
+                    error = %e,
+                    "Couldn't move the unparsable settings file aside"
                 );
                 false
             }
@@ -332,18 +546,205 @@ impl AppConfig {
     /// Saves config to `path` as pretty-printed JSON.
     ///
     /// Creates the parent directory if it does not exist and sets
-    /// restrictive permissions on it.
+    /// restrictive permissions on it. The JSON goes to a new sibling temp
+    /// file (owner-only on Unix) that is synced to disk and then renamed over
+    /// the config, so a reader never sees a half-written file. When `path` is
+    /// a symlink, the file it points to is replaced and the link is kept.
     pub fn save(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
+        Self::create_parent_dir(path)?;
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let target = Self::save_target(path)?;
+        let temp = Self::save_temp_path(&target);
+        match std::fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let result = Self::write_new_private_file(&temp, json.as_bytes())
+            .and_then(|()| std::fs::rename(&temp, &target));
+        if result.is_err() {
+            // Best-effort: the save already failed; a leftover temp file only
+            // costs disk space and is removed by the next save.
+            if let Err(e) = std::fs::remove_file(&temp) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(error = %e, "Failed to remove a config temp file");
+                }
+            }
+        }
+        result
+    }
+
+    /// Saves the settings in `self` that differ from `base` over the file at
+    /// `path`, keeping the file's value for every other setting, so a save
+    /// never writes back a stale copy of a setting changed in the file since
+    /// `base`. The file's settings are normalized the way loading does before
+    /// they are kept. With no `base`, `self` is saved whole and the file isn't
+    /// read. With a `base` and no file, `self` is saved whole; with a `base`
+    /// and an unparsable file, the file is moved aside to `<path>.bak` first,
+    /// then `self` is saved whole, and the outcome is
+    /// [`SettingsSaveOutcome::MovedAside`]. The read and the write happen
+    /// under an exclusive lock on `<path>.lock`, so two saves to the same path
+    /// never interleave.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the settings folder can't be created, the lock
+    /// can't be taken, the file can't be read, an unparsable file can't be
+    /// moved aside, a changed setting has no valid saved form (a NaN or
+    /// infinite float), or the write fails. The file is left as it was in
+    /// every case but a failed write. When the write fails after an
+    /// unparsable file was moved aside, the error carries the context
+    /// [`SettingsMovedAsideUnsaved`].
+    pub fn save_changes(
+        &self,
+        base: Option<&AppConfig>,
+        path: &Path,
+    ) -> anyhow::Result<SettingsSaveOutcome> {
+        const WRITE_FAILED: &str = "Couldn't write the settings file";
+        let _lock = Self::lock_for_writing(path)?;
+        let Some(base) = base else {
+            self.save(path).context(WRITE_FAILED)?;
+            return Ok(SettingsSaveOutcome::Saved);
+        };
+        match self.merged_over_file(base, path)? {
+            FileMerge::NoFile => self.save(path).context(WRITE_FAILED)?,
+            FileMerge::Merged(merged) => merged.save(path).context(WRITE_FAILED)?,
+            FileMerge::MovedAside {
+                backup,
+                parse_error,
+            } => {
+                return match self.save(path) {
+                    Ok(()) => Ok(SettingsSaveOutcome::MovedAside {
+                        backup,
+                        parse_error,
+                    }),
+                    Err(e) => Err(e).context(SettingsMovedAsideUnsaved {
+                        backup,
+                        parse_error,
+                    }),
+                };
+            }
+        }
+        Ok(SettingsSaveOutcome::Saved)
+    }
+
+    /// `self` merged over the settings file at `path`: the file's settings,
+    /// normalized the way loading does, with every setting that differs
+    /// between `self` and `base` taken from `self`. An unparsable file is
+    /// moved aside to `<path>.bak` instead.
+    fn merged_over_file(&self, base: &AppConfig, path: &Path) -> anyhow::Result<FileMerge> {
+        let mut on_disk = match read_settings_file(path) {
+            SettingsFileRead::Parsed(config) => *config,
+            SettingsFileRead::Missing => return Ok(FileMerge::NoFile),
+            SettingsFileRead::Unreadable(e) => {
+                return Err(e).context("Couldn't read the settings file");
+            }
+            SettingsFileRead::Unparsable(e) => {
+                if !Self::backup_broken_file(path) {
+                    anyhow::bail!(
+                        "The settings file can't be parsed ({e}) and couldn't be moved aside"
+                    );
+                }
+                return Ok(FileMerge::MovedAside {
+                    backup: backup_path(path),
+                    parse_error: e.to_string(),
+                });
+            }
+        };
+        on_disk.with_builtins_merged();
+        on_disk.sanitize();
+
+        let mut merged = to_json_map(&on_disk)?;
+        let base = to_json_map(base)?;
+        for (key, value) in to_json_map(self)? {
+            if base.get(&key) != Some(&value) {
+                merged.insert(key, value);
+            }
+        }
+        let merged = serde_json::from_value(Value::Object(merged))
+            .context("The changed settings have no valid saved form")?;
+        Ok(FileMerge::Merged(Box::new(merged)))
+    }
+
+    /// Creates the folder holding `path` when needed, then takes the settings
+    /// lock as [`lock_settings`](Self::lock_settings) does. The folder may be
+    /// created even when the lock then fails.
+    fn lock_for_writing(path: &Path) -> anyhow::Result<File> {
+        Self::create_parent_dir(path).context("Couldn't create the settings folder")?;
+        Self::lock_settings(path).context("Couldn't lock the settings file")
+    }
+
+    /// Takes an exclusive lock on the sibling file `<path>.lock` (created
+    /// owner-only on Unix when missing), blocking until it is free. The lock
+    /// is held until the returned handle is dropped.
+    fn lock_settings(path: &Path) -> io::Result<File> {
+        let file = crate::permissions::open_owner_only(&lock_path(path))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Creates the folder holding `path`, owner-only, when it doesn't exist.
+    fn create_parent_dir(path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.exists() {
                 std::fs::create_dir_all(parent)?;
                 crate::permissions::set_owner_only_dir_permissions(parent);
             }
         }
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, &json)?;
-        crate::permissions::set_owner_only_file_permissions(path);
         Ok(())
+    }
+
+    /// The file [`save`](Self::save) replaces: `path` itself, or the file it
+    /// links to when `path` is a symlink (created when the link dangles).
+    fn save_target(path: &std::path::Path) -> Result<PathBuf, std::io::Error> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(path) {
+                Ok(target) => Ok(target),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let link = std::fs::read_link(path)?;
+                    Ok(match path.parent() {
+                        Some(parent) => parent.join(link),
+                        None => link,
+                    })
+                }
+                Err(e) => Err(e),
+            },
+            Ok(_) => Ok(path.to_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The temp file [`save`](Self::save) writes before renaming it over
+    /// `path`: a sibling named after `path` and this process, so two windows
+    /// saving at once never share one.
+    fn save_temp_path(path: &std::path::Path) -> PathBuf {
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".{}.tmp", std::process::id()));
+        path.with_file_name(name)
+    }
+
+    /// The temp file name [`save`](Self::save) writes for `path`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn save_temp_path_for_tests(path: &Path) -> PathBuf {
+        Self::save_temp_path(path)
+    }
+
+    /// Creates `path`, which must not exist yet, owner-only on Unix, writes
+    /// `bytes` to it, and syncs the file to disk. Refusing an existing name
+    /// means a symlink planted there is never followed.
+    fn write_new_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.write_all(bytes)?;
+        crate::file_sync::sync_to_disk(&file)
     }
 
     /// Adds any built-in theme that is missing, so configs serialized by
@@ -430,6 +831,9 @@ impl AppConfig {
     /// Returns the previous `current_theme` when it named an unknown theme
     /// and had to be reset to "System", so callers can tell the user.
     pub fn sanitize(&mut self) -> Option<String> {
+        if !self.max_zoom_level.is_finite() {
+            self.max_zoom_level = DEFAULT_MAX_ZOOM_LEVEL;
+        }
         self.max_zoom_level = self.max_zoom_level.max(1.0);
         self.current_zoom_level = self.current_zoom_level.clamp(0.5, self.max_zoom_level);
         self.font_size = self.font_size.clamp(6.0, 72.0);
@@ -479,6 +883,14 @@ impl AppConfig {
 
         theme_reset
     }
+}
+
+/// `config` as a JSON object keyed by setting name. `AppConfig` derives
+/// `Serialize` and holds no map with non-string keys, so neither conversion
+/// fails in practice; an error would still reach the caller.
+fn to_json_map(config: &AppConfig) -> anyhow::Result<Map<String, Value>> {
+    let value = serde_json::to_value(config).context("Couldn't convert the settings to JSON")?;
+    serde_json::from_value(value).context("The settings didn't convert to a JSON object")
 }
 
 #[cfg(test)]
@@ -1463,5 +1875,619 @@ mod tests {
         // Bypass save-time sanitize by writing the JSON directly.
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(AppConfig::peek_window_geometry(&path), None);
+    }
+
+    // ── single_instance and atomic save ─────────────────────────────
+
+    fn dir_entry_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn single_instance_defaults_to_off() {
+        assert!(!AppConfig::default().single_instance);
+    }
+
+    #[test]
+    fn peek_single_instance_reads_a_saved_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = AppConfig {
+            single_instance: true,
+            ..Default::default()
+        };
+        config.save(&path).unwrap();
+
+        assert!(AppConfig::peek_single_instance(&path));
+    }
+
+    #[test]
+    fn peek_single_instance_is_false_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        assert!(!AppConfig::peek_single_instance(&path));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn peek_single_instance_is_false_for_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{\"single_instance\": tru}").unwrap();
+
+        assert!(!AppConfig::peek_single_instance(&path));
+    }
+
+    #[test]
+    fn peek_single_instance_is_false_when_the_field_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"current_theme": "Dark"}"#).unwrap();
+
+        assert!(!AppConfig::peek_single_instance(&path));
+    }
+
+    #[test]
+    fn save_replaces_an_existing_config_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig::default().save(&path).unwrap();
+        let updated = AppConfig {
+            single_instance: true,
+            ..Default::default()
+        };
+
+        updated.save(&path).unwrap();
+
+        assert!(AppConfig::peek_single_instance(&path));
+        assert_eq!(dir_entry_names(dir.path()), vec!["config.json".to_string()]);
+    }
+
+    #[test]
+    fn save_replaces_a_stale_temp_file_left_by_an_earlier_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(AppConfig::save_temp_path(&path), b"stale").unwrap();
+
+        AppConfig::default().save(&path).unwrap();
+
+        assert_eq!(dir_entry_names(dir.path()), vec!["config.json".to_string()]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<AppConfig>(&saved).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_a_symlink_keeps_the_link_and_updates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.json");
+        let link = dir.path().join("config.json");
+        AppConfig::default().save(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let updated = AppConfig {
+            single_instance: true,
+            ..Default::default()
+        };
+
+        updated.save(&link).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(AppConfig::peek_single_instance(&target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_a_dangling_symlink_creates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.json");
+        std::os::unix::fs::symlink("real.json", &link).unwrap();
+
+        AppConfig::default().save(&link).unwrap();
+
+        assert!(dir.path().join("real.json").is_file());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn save_onto_a_directory_fails_and_removes_its_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::create_dir(&path).unwrap();
+
+        let result = AppConfig::default().save(&path);
+
+        assert!(result.is_err());
+        assert_eq!(dir_entry_names(dir.path()), vec!["config.json".to_string()]);
+    }
+
+    // ── clickable_links ─────────────────────────────────────────────
+
+    #[test]
+    fn clickable_links_defaults_to_off() {
+        assert!(!AppConfig::default().clickable_links);
+    }
+
+    #[test]
+    fn clickable_links_loads_off_from_a_config_without_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"current_theme": "Dark", "word_wrap": true}"#).unwrap();
+
+        let config = AppConfig::load_or_create(&path);
+
+        assert!(config.word_wrap);
+        assert!(!config.clickable_links);
+    }
+
+    #[test]
+    fn clickable_links_on_survives_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = AppConfig {
+            clickable_links: true,
+            ..Default::default()
+        };
+
+        config.save(&path).unwrap();
+        let loaded = AppConfig::load_or_create(&path);
+
+        assert!(loaded.clickable_links);
+    }
+
+    // ── save_changes ────────────────────────────────────────────────
+
+    fn read_saved(path: &Path) -> AppConfig {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn with_word_wrap() -> AppConfig {
+        AppConfig {
+            word_wrap: true,
+            ..Default::default()
+        }
+    }
+
+    fn open_lock_file(path: &Path) -> File {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path(path))
+            .unwrap()
+    }
+
+    #[test]
+    fn save_changes_keeps_a_setting_another_window_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        with_word_wrap().save(&path).unwrap();
+        let mine = AppConfig {
+            workspace_sidebar_visible: true,
+            ..Default::default()
+        };
+
+        mine.save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        let saved = read_saved(&path);
+        assert!(saved.workspace_sidebar_visible);
+        assert!(saved.word_wrap);
+    }
+
+    #[test]
+    fn save_changes_without_a_base_saves_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        with_word_wrap().save(&path).unwrap();
+
+        AppConfig::default().save_changes(None, &path).unwrap();
+
+        assert_eq!(read_saved(&path), AppConfig::default());
+    }
+
+    #[test]
+    fn save_changes_without_a_file_saves_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings").join("config.json");
+
+        with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        assert_eq!(read_saved(&path), with_word_wrap());
+    }
+
+    #[test]
+    fn save_changes_moves_an_unparsable_file_aside_and_saves_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+
+        with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        let backup = std::fs::read_to_string(dir.path().join("config.json.bak")).unwrap();
+        assert_eq!(backup, "not json");
+        assert_eq!(read_saved(&path), with_word_wrap());
+    }
+
+    #[test]
+    fn save_changes_leaves_an_unparsable_file_it_cant_move_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+        let backup = dir.path().join("config.json.bak");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("keep.txt"), "x").unwrap();
+
+        let result = with_word_wrap().save_changes(Some(&AppConfig::default()), &path);
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn save_changes_reports_a_file_it_cant_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::create_dir(&path).unwrap();
+
+        let result = with_word_wrap().save_changes(Some(&AppConfig::default()), &path);
+
+        assert!(result.is_err());
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn save_changes_refuses_a_setting_with_no_saved_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig::default().save(&path).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mine = AppConfig {
+            font_size: f32::NAN,
+            ..Default::default()
+        };
+
+        let result = mine.save_changes(Some(&AppConfig::default()), &path);
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn save_changes_writes_an_out_of_range_file_value_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"max_zoom_level": 1e39, "font_size": 1e39}"#).unwrap();
+
+        with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        let saved = read_saved(&path);
+        assert!(saved.word_wrap);
+        assert!((saved.max_zoom_level - DEFAULT_MAX_ZOOM_LEVEL).abs() < f32::EPSILON);
+        assert!((saved.font_size - 72.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn lock_settings_holds_the_lock_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let guard = AppConfig::lock_settings(&path).unwrap();
+        let other = open_lock_file(&path);
+
+        let while_held = other.try_lock();
+        drop(guard);
+        let after_drop = other.try_lock();
+
+        assert!(matches!(while_held, Err(std::fs::TryLockError::WouldBlock)));
+        assert!(after_drop.is_ok());
+    }
+
+    #[test]
+    fn save_changes_waits_for_a_held_settings_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig::default().save(&path).unwrap();
+        let held = AppConfig::lock_settings(&path).unwrap();
+        let saver = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                with_word_wrap().save_changes(Some(&AppConfig::default()), &path)
+            })
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let finished_while_held = saver.is_finished();
+        drop(held);
+        saver.join().unwrap().unwrap();
+
+        assert!(!finished_while_held);
+        assert!(read_saved(&path).word_wrap);
+    }
+
+    fn put_directory_at(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("keep.txt"), "x").unwrap();
+    }
+
+    fn parse_error_of(bytes: &[u8]) -> String {
+        serde_json::from_slice::<AppConfig>(bytes)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn save_changes_reports_where_it_moved_an_unparsable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+
+        let outcome = with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            SettingsSaveOutcome::MovedAside {
+                backup: dir.path().join("config.json.bak"),
+                parse_error: parse_error_of(b"not json"),
+            }
+        );
+    }
+
+    #[test]
+    fn save_changes_names_the_backup_when_the_write_after_a_move_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+        put_directory_at(&AppConfig::save_temp_path(&path));
+
+        let error = with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap_err();
+
+        let backup_path = dir.path().join("config.json.bak");
+        assert_eq!(
+            error.downcast_ref::<SettingsMovedAsideUnsaved>(),
+            Some(&SettingsMovedAsideUnsaved {
+                backup: backup_path.clone(),
+                parse_error: parse_error_of(b"not json"),
+            })
+        );
+        assert!(format!("{error:#}").starts_with(&format!(
+            "The unparsable settings file was moved to {}, but the settings couldn't be written: ",
+            backup_path.display()
+        )));
+        assert_eq!(std::fs::read_to_string(&backup_path).unwrap(), "not json");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn save_changes_over_a_valid_file_reports_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig::default().save(&path).unwrap();
+
+        let outcome = with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        assert_eq!(outcome, SettingsSaveOutcome::Saved);
+    }
+
+    #[test]
+    fn save_changes_keeps_the_parse_error_when_it_cant_move_the_file_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+        put_directory_at(&dir.path().join("config.json.bak"));
+
+        let error = with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains(&parse_error_of(b"not json")));
+    }
+
+    #[test]
+    fn save_changes_moves_a_file_that_isnt_utf8_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let bytes = [0xff, 0xfe, 0x00];
+        std::fs::write(&path, bytes).unwrap();
+
+        let outcome = with_word_wrap()
+            .save_changes(Some(&AppConfig::default()), &path)
+            .unwrap();
+
+        assert!(matches!(outcome, SettingsSaveOutcome::MovedAside { .. }));
+        assert_eq!(
+            std::fs::read(dir.path().join("config.json.bak")).unwrap(),
+            bytes
+        );
+    }
+
+    // ── load under the settings lock ────────────────────────────────
+
+    #[test]
+    fn lock_path_appends_lock_to_the_settings_file_name() {
+        let path = Path::new("settings").join("rust-pad.json");
+
+        assert_eq!(
+            lock_path(&path),
+            Path::new("settings").join("rust-pad.json.lock")
+        );
+    }
+
+    #[test]
+    fn load_creates_the_default_only_after_taking_the_settings_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let held = AppConfig::lock_settings(&path).unwrap();
+        let loader = {
+            let path = path.clone();
+            std::thread::spawn(move || AppConfig::load_or_create_with_report(&path))
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let finished_while_held = loader.is_finished();
+        let created_while_held = path.exists();
+        with_word_wrap().save(&path).unwrap();
+        drop(held);
+        let (loaded, _) = loader.join().unwrap();
+
+        assert!(!finished_while_held);
+        assert!(!created_while_held);
+        assert!(loaded.word_wrap);
+        assert!(read_saved(&path).word_wrap);
+    }
+
+    #[test]
+    fn load_moves_a_broken_file_aside_only_after_taking_the_settings_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+        let held = AppConfig::lock_settings(&path).unwrap();
+        let loader = {
+            let path = path.clone();
+            std::thread::spawn(move || AppConfig::load_or_create_with_report(&path))
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let finished_while_held = loader.is_finished();
+        with_word_wrap().save(&path).unwrap();
+        drop(held);
+        let (loaded, report) = loader.join().unwrap();
+
+        assert!(!finished_while_held);
+        assert!(loaded.word_wrap);
+        assert_eq!(report.parse_error, None);
+        assert!(!dir.path().join("config.json.bak").exists());
+    }
+
+    #[test]
+    fn load_without_the_settings_lock_creates_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        put_directory_at(&lock_path(&path));
+        assert!(AppConfig::lock_settings(&path).is_err());
+
+        let (loaded, report) = AppConfig::load_or_create_with_report(&path);
+
+        assert_eq!(loaded, AppConfig::default());
+        assert_eq!(report, ConfigLoadReport::default());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn load_without_the_settings_lock_leaves_a_broken_file_and_blocks_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+        put_directory_at(&lock_path(&path));
+        assert!(AppConfig::lock_settings(&path).is_err());
+
+        let (_, report) = AppConfig::load_or_create_with_report(&path);
+
+        assert!(report.parse_error.is_some());
+        assert!(report.save_blocked);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        assert!(!dir.path().join("config.json.bak").exists());
+    }
+
+    #[test]
+    fn load_without_the_settings_lock_leaves_a_file_it_cant_read_and_blocks_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        put_directory_at(&path);
+        put_directory_at(&lock_path(&path));
+        assert!(AppConfig::lock_settings(&path).is_err());
+
+        let (_, report) = AppConfig::load_or_create_with_report(&path);
+
+        assert!(report.read_error.is_some());
+        assert_eq!(report.parse_error, None);
+        assert!(report.save_blocked);
+        assert!(path.is_dir());
+        assert!(!dir.path().join("config.json.bak").exists());
+    }
+
+    #[test]
+    fn load_of_a_valid_file_takes_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig::default().save(&path).unwrap();
+
+        AppConfig::load_or_create_with_report(&path);
+
+        assert_eq!(dir_entry_names(dir.path()), vec!["config.json".to_string()]);
+    }
+
+    #[test]
+    fn load_reports_a_broken_file_it_cant_move_aside_and_blocks_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "not json").unwrap();
+        put_directory_at(&dir.path().join("config.json.bak"));
+
+        let (_, report) = AppConfig::load_or_create_with_report(&path);
+
+        assert!(report.parse_error.is_some());
+        assert!(report.save_blocked);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn load_leaves_a_file_it_cant_read_in_place_and_blocks_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        put_directory_at(&path);
+
+        let (_, report) = AppConfig::load_or_create_with_report(&path);
+
+        assert!(report.read_error.is_some());
+        assert_eq!(report.parse_error, None);
+        assert!(report.save_blocked);
+        assert!(path.is_dir());
+        assert!(!dir.path().join("config.json.bak").exists());
+    }
+
+    #[test]
+    fn sanitize_replaces_a_max_zoom_that_isnt_finite() {
+        let mut positive = AppConfig {
+            max_zoom_level: f32::INFINITY,
+            ..Default::default()
+        };
+        let mut negative = AppConfig {
+            max_zoom_level: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        let mut below_one = AppConfig {
+            max_zoom_level: -2.0,
+            ..Default::default()
+        };
+
+        positive.sanitize();
+        negative.sanitize();
+        below_one.sanitize();
+
+        assert!((positive.max_zoom_level - DEFAULT_MAX_ZOOM_LEVEL).abs() < f32::EPSILON);
+        assert!((negative.max_zoom_level - DEFAULT_MAX_ZOOM_LEVEL).abs() < f32::EPSILON);
+        assert!((below_one.max_zoom_level - 1.0).abs() < f32::EPSILON);
     }
 }

@@ -4,31 +4,41 @@ mod about_dialog;
 mod activity_bar;
 mod auto_save;
 mod breadcrumb;
+mod case_rename;
 pub(crate) mod chrome;
 mod clipboard;
+mod close_guard;
 mod confirm_dialog;
 mod context_menu;
+mod deleted_files;
 mod drag_drop;
 mod editing;
 mod external_change_dialog;
 mod file_dialog_state;
 mod file_ops;
 mod find_results;
+mod flush_tick;
+mod instance_requests;
+mod links;
 mod live_monitor;
 mod menu_bar;
 mod pass_trace;
+mod portable_folder;
 mod print;
 mod problems_dialog;
 mod recent_files;
 pub mod resolved_theme;
 mod search;
 mod settings_dialog;
+mod settings_persist;
 mod shortcuts;
+mod single_pane;
 mod split;
 mod status_bar;
 mod sync_scroll;
 mod tab_bar;
 mod theme_controller;
+mod unwatched_folder;
 mod view_state;
 pub(crate) mod workspace_ops;
 
@@ -53,8 +63,9 @@ use rust_pad_core::cursor::Position;
 use rust_pad_core::history::{HistoryConfig, PersistenceLayer};
 
 use crate::dialogs::{FindReplaceDialog, GoToLineDialog};
-use crate::editor::EditorWidget;
 use crate::tabs::TabManager;
+use close_guard::ExitRecheck;
+use file_ops::CloseScope;
 
 /// How often to flush undo history to disk (in seconds).
 const FLUSH_INTERVAL_SECS: u64 = 30;
@@ -85,7 +96,7 @@ fn display_path(path: &Path) -> String {
 }
 
 /// Arguments passed from the command line to the application.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct StartupArgs {
     /// File paths to open on startup.
     pub files: Vec<PathBuf>,
@@ -98,6 +109,11 @@ pub struct StartupArgs {
     /// first-frame off-screen correction so it never yanks a window the OS
     /// placed itself.
     pub restored_position: bool,
+    /// This window's single-instance role, decided by the launch.
+    pub instance: crate::single_instance::InstanceRole,
+    /// The platform instance directory, or `None` in portable mode or
+    /// without a platform data directory.
+    pub instance_dir: Option<PathBuf>,
 }
 
 /// Which color theme to use.
@@ -166,6 +182,19 @@ pub struct App {
     pub word_wrap: bool,
     pub show_special_chars: bool,
     pub show_line_numbers: bool,
+    /// Whether editor links are underlined, open on Ctrl+Click (Cmd+Click on
+    /// macOS), show the pointing-hand cursor while Ctrl (Cmd) is held over
+    /// them, and get Open Link and Copy Link in the editor's right-click
+    /// menu. Persisted in `AppConfig::clickable_links`.
+    pub clickable_links: bool,
+    /// Hands an editor link the user chose to open to the program that opens
+    /// it.
+    link_launcher: links::LinkLauncher,
+    /// The link the most recent right-click in an editor found, captured at
+    /// that right-click, with the id of the document that editor showed.
+    /// `Some` only when Clickable links was on and no modal dialog was open;
+    /// `None` when that right-click found no link.
+    context_menu_link: Option<(u64, String)>,
     pub show_breadcrumb: bool,
     breadcrumb_cache: breadcrumb::BreadcrumbCache,
     pub restore_open_files: bool,
@@ -174,14 +203,21 @@ pub struct App {
     pub auto_save: AutoSaveController,
     pub recent_files: RecentFilesManager,
     config_path: PathBuf,
-    /// Set when the unparsable settings file could not be moved aside at
-    /// load time; saving must be skipped so the original is never clobbered.
+    /// Set when the settings file was left in place at load (unreadable, or
+    /// unparsable and not moved aside); saving is skipped for the session so
+    /// its defaults never replace the file's settings.
     config_save_blocked: bool,
+    /// What this window last saved to the settings file, and whether saving
+    /// is failing.
+    settings_save: settings_persist::SettingsSaveState,
     clipboard: Option<arboard::Clipboard>,
     dialog_state: DialogState,
     /// Highlighted choice index for the active confirm dialog (close/reload).
     /// Reset to the safe default whenever a confirm dialog is raised.
     confirm_focus: usize,
+    /// What the File Not Found on Disk prompt remembers between frames, for
+    /// the document it last asked about; `None` once that question is gone.
+    deleted_prompt: Option<deleted_files::DeletedPrompt>,
     /// Test-only capture of split-pane geometry for each pane rendered in the
     /// last split frame: `(pane, pane_rect, editor_rect, vscroll_track)`. The
     /// vscroll track is `None` when that pane's editor needs no vertical
@@ -193,6 +229,10 @@ pub struct App {
         egui::Rect,
         Option<egui::Rect>,
     )>,
+    /// Test-only capture of the editor rect from the last single-pane frame,
+    /// `None` until a single-pane frame renders.
+    #[cfg(test)]
+    pub(crate) test_single_pane_editor_rect: Option<egui::Rect>,
     pub find_replace: FindReplaceDialog,
     /// State for the Ctrl+Shift+U "cycle case" command: the case to apply next
     /// and the selection signature it applies to. `None` until the first press,
@@ -270,9 +310,6 @@ pub struct App {
     editor_kbd_focus: bool,
     /// Tab count on the previous frame, used to detect tab open/close.
     prev_tab_count: usize,
-    /// When true, the "Close All" operation is in progress and should
-    /// continue prompting for modified tabs after each dialog resolution.
-    closing_all: bool,
     /// Active tab drag-and-drop state (`None` when no drag is in progress).
     pub(crate) tab_drag: Option<tab_bar::TabDragState>,
     /// Per-pane tab scroll offsets (left/right pane).
@@ -347,15 +384,29 @@ pub struct App {
     /// Whether the poll already warned about a failing scheme detection
     /// (warn-once, not per poll).
     system_theme_poll_warned: bool,
+    /// The platform instance directory, or `None` in portable mode or
+    /// without a platform data directory.
+    instance_dir: Option<PathBuf>,
+    /// Launches handed over by the inbox reader, applied in order once no
+    /// modal dialog is open.
+    pending_requests: std::collections::VecDeque<crate::single_instance::Delivery>,
+    /// This window's single-instance role. Declared last so the instance
+    /// lock it may hold is dropped after every store this struct owns.
+    instance: crate::single_instance::InstanceRole,
 }
 
 #[derive(Debug, Default)]
 pub(crate) enum DialogState {
     #[default]
     None,
-    ConfirmClose(usize),
+    /// The tab at `idx` has unsaved changes; asks whether to save, discard or
+    /// cancel. `scope` says what answering it continues.
+    ConfirmClose { idx: usize, scope: CloseScope },
     /// The user requested a reload-from-disk on a modified document.
     ConfirmReload,
+    /// An exit walk answered every tab at risk while a save was in flight; nothing is shown.
+    /// The window closes when the save ends or on another close request; Escape cancels.
+    ExitWaitingForIo,
     /// A file exceeded the size limit; ask the user whether to open it anyway.
     ConfirmLargeFile {
         path: std::path::PathBuf,
@@ -393,7 +444,7 @@ impl App {
     /// [`FONT_FAMILY_MEDIUM`] / [`FONT_FAMILY_SEMIBOLD`], built on top of the
     /// full proportional list so icons and fallback glyphs render inside
     /// bold chrome labels too.
-    fn install_fonts(ctx: &egui::Context) {
+    pub(crate) fn install_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
         for (name, bytes) in [
             (
@@ -481,7 +532,10 @@ impl App {
     }
 
     /// Creates a new application instance.
-    pub fn new(cc: &eframe::CreationContext<'_>, args: StartupArgs) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut args: StartupArgs) -> Self {
+        let instance = std::mem::take(&mut args.instance);
+        let instance_dir = args.instance_dir.take();
+        Self::report_single_instance_fallback(&instance);
         // Disable egui's built-in keyboard zoom so Ctrl+/- only affects the editor text
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
@@ -498,23 +552,13 @@ impl App {
             AppConfig::config_path()
         };
         let (app_config, config_report) = AppConfig::load_or_create_with_report(&config_path);
-        if let Some(parse_error) = &config_report.parse_error {
-            crate::problem_log::warn_problem(&format!(
-                "Settings file {} could not be read and was reset to defaults ({parse_error}). \
-                 The previous file was kept as a .bak backup.",
-                config_path.display()
-            ));
-        }
-        if let Some(previous) = &config_report.theme_reset {
-            crate::problem_log::info_problem(&format!(
-                "Theme '{previous}' from the settings file no longer exists; using System instead"
-            ));
-        }
-        if config_report.save_blocked {
-            crate::problem_log::warn_problem(
-                "The broken settings file could not be moved aside; settings changes will NOT \
-                 be saved this session to protect it",
-            );
+        settings_persist::report_config_load(&config_path, &config_report);
+        if args.portable {
+            // The settings path is a file name joined onto a folder, so it
+            // always has a parent.
+            if let Some(folder) = config_path.parent() {
+                portable_folder::report_if_others_can_write(folder);
+            }
         }
 
         let theme_ctrl = ThemeController::new(
@@ -594,6 +638,9 @@ impl App {
             word_wrap: app_config.word_wrap,
             show_special_chars: app_config.show_special_chars,
             show_line_numbers: app_config.show_line_numbers,
+            clickable_links: app_config.clickable_links,
+            link_launcher: links::launch_with_default_app,
+            context_menu_link: None,
             show_breadcrumb: app_config.show_breadcrumb,
             breadcrumb_cache: breadcrumb::BreadcrumbCache::default(),
             restore_open_files: app_config.restore_open_files,
@@ -620,13 +667,17 @@ impl App {
             ),
             config_path,
             config_save_blocked: config_report.save_blocked,
+            settings_save: settings_persist::SettingsSaveState::default(),
             clipboard: arboard::Clipboard::new().ok(),
             dialog_state: DialogState::None,
             confirm_focus: 0,
+            deleted_prompt: None,
             folder_search_generation: 0,
             pending_find_nav: None,
             #[cfg(test)]
             test_pane_probe: Vec::new(),
+            #[cfg(test)]
+            test_single_pane_editor_rect: None,
             find_replace: FindReplaceDialog::new(),
             case_cycle: None,
             find_results: find_results::FindResultsPanel::default(),
@@ -658,7 +709,6 @@ impl App {
             prev_active_tab: 0,
             editor_kbd_focus: false,
             prev_tab_count: 0,
-            closing_all: false,
             tab_drag: None,
             pane_tab_scroll_offset: [0.0; 2],
             pane_tabs_overflow: [false; 2],
@@ -685,6 +735,9 @@ impl App {
             last_system_theme_poll: Instant::now(),
             system_theme_applied: system_theme_applied.clone(),
             system_theme_poll_warned: false,
+            instance_dir,
+            pending_requests: std::collections::VecDeque::new(),
+            instance,
         };
 
         // Reapply persisted split-view layout once the App is fully built.
@@ -706,6 +759,13 @@ impl App {
         // Seed the view-state fingerprint with the just-restored values so the
         // first flush tick doesn't re-persist an unchanged view.
         app.last_view_state_sig = Some(app.view_state_sig());
+
+        // The settings as this window now runs them count as saved, so its
+        // saves write only what changes from here on.
+        app.settings_save = settings_persist::SettingsSaveState::after_load(
+            app.current_config(),
+            config_report.theme_reset.as_deref(),
+        );
 
         app
     }
@@ -868,7 +928,6 @@ impl App {
         let mut entries = Vec::with_capacity(tabs.documents.len());
         let mut content = Vec::new();
         let mut over_limit = Vec::new();
-        let limit_bytes = max_kb * 1024;
 
         for doc in &mut tabs.documents {
             let tab_color = doc.tab_color.map(|c| c.as_serde_str().to_string());
@@ -890,7 +949,7 @@ impl App {
                 }
             };
             let text = doc.buffer.to_string();
-            if max_kb > 0 && text.len() > limit_bytes {
+            if close_guard::session_omits_content(text.len(), max_kb) {
                 over_limit.push(OverLimitTab {
                     session_id: sid.clone(),
                     kb: text.len() / 1024,
@@ -1270,6 +1329,7 @@ impl App {
         self.show_file_open_error_dialog(ctx);
         self.show_print_error_dialog(ctx);
         self.show_external_change_dialog(ctx);
+        self.show_deleted_file_prompt(ctx);
         self.show_settings_dialog(ctx);
 
         if self.about_open {
@@ -1303,20 +1363,29 @@ impl App {
 
     /// Shows the confirm-close dialog when a tab has unsaved changes.
     fn show_confirm_close_dialog(&mut self, ctx: &egui::Context) {
-        let DialogState::ConfirmClose(idx) = self.dialog_state else {
+        let moved = match self.recheck_exit_prompt() {
+            ExitRecheck::Unchanged => false,
+            ExitRecheck::Moved => true,
+            ExitRecheck::Finished => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        };
+        let DialogState::ConfirmClose { idx, scope } = self.dialog_state else {
             return;
         };
 
         let mut open = true;
-        let title = if idx < self.tabs.tab_count() {
-            self.tabs.documents[idx].title.clone()
-        } else {
-            "Document".to_string()
+        let (title, doc_id) = match self.tabs.documents.get(idx) {
+            Some(doc) => (doc.title.clone(), Some(doc.id)),
+            None => ("Document".to_string(), None),
         };
 
         let chrome = self.theme_ctrl.chrome.clone();
         let mut chosen = None;
+        // One window per document: a click aimed at another tab's prompt can't land on this one.
         egui::Window::new("Unsaved Changes")
+            .id(egui::Id::new(("unsaved_changes", doc_id)))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1333,55 +1402,22 @@ impl App {
                 );
             });
 
-        match chosen {
-            Some(0) => self.confirm_close_save(idx),
-            Some(1) => self.confirm_close_discard(idx),
+        let close_window = match self.settle_moved_prompt(moved, chosen) {
+            Some(0) => self.confirm_close_save(idx, scope),
+            Some(1) => self.confirm_close_discard(idx, scope),
             Some(2) => {
                 self.dialog_state = DialogState::None;
-                self.closing_all = false;
+                false
             }
-            _ => {}
+            _ => false,
+        };
+        if close_window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         if !open {
             self.dialog_state = DialogState::None;
-            self.closing_all = false;
         }
-    }
-
-    /// Handles the "Save & Close" choice of the confirm-close dialog.
-    ///
-    /// A file-backed tab is saved and closed. An untitled tab is instead sent
-    /// to the save-as flow and kept open, so its content is never silently
-    /// discarded.
-    fn confirm_close_save(&mut self, idx: usize) {
-        if idx >= self.tabs.tab_count() {
-            self.dialog_state = DialogState::None;
-            self.continue_close_all();
-            return;
-        }
-        if self.tabs.documents[idx].file_path.is_some() {
-            let _ = self.tabs.documents[idx].save();
-            self.cleanup_session_for_tab(idx);
-            self.tabs.close_tab(idx);
-            self.dialog_state = DialogState::None;
-            self.continue_close_all();
-        } else {
-            self.tabs.switch_to(idx);
-            self.dialog_state = DialogState::None;
-            self.closing_all = false;
-            self.save_as_dialog();
-        }
-    }
-
-    /// Handles the "Discard" choice of the confirm-close dialog.
-    fn confirm_close_discard(&mut self, idx: usize) {
-        if idx < self.tabs.tab_count() {
-            self.cleanup_session_for_tab(idx);
-            self.tabs.close_tab(idx);
-        }
-        self.dialog_state = DialogState::None;
-        self.continue_close_all();
     }
 
     /// Shows the confirm-reload dialog when the user wants to reload a modified document.
@@ -1715,6 +1751,16 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.filter_input_for_file_prompts(raw_input);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.instance_tick(ctx);
+        self.flush_tick(ctx);
+        self.auto_save_tick(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let pass_start = Instant::now();
         let ctx = ui.ctx().clone();
@@ -1762,7 +1808,7 @@ impl eframe::App for App {
                     .fill(self.theme_ctrl.chrome.chrome_bg)
                     .inner_margin(egui::Margin::symmetric(8, 4)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 self.show_menu_bar(ui, &ctx);
             });
 
@@ -1773,7 +1819,7 @@ impl eframe::App for App {
                     .fill(self.theme_ctrl.chrome.status_bg)
                     .inner_margin(egui::Margin::symmetric(8, 0)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 self.show_status_bar(ui);
             });
 
@@ -1796,7 +1842,7 @@ impl eframe::App for App {
             .exact_size(self.theme_ctrl.metrics.activity_bar_width)
             .resizable(false)
             .frame(egui::Frame::new().fill(self.theme_ctrl.chrome.activity_bg))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let rect = ui.max_rect();
                 let border = self.theme_ctrl.chrome.border;
                 ui.painter().line_segment(
@@ -1820,7 +1866,7 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(width)
                 .size_range(150.0..=500.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     self.workspace_sidebar.show(ui, &chrome_theme, &metrics)
                 })
                 .inner
@@ -1840,7 +1886,7 @@ impl eframe::App for App {
         self.editor_kbd_focus = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.theme_ctrl.theme.bg_color))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 if self.is_split() {
                     // Split-pane render path. Each pane renders its own
                     // tab strip + editor. Routing to the focused pane is
@@ -1849,62 +1895,7 @@ impl eframe::App for App {
                     return;
                 }
 
-                // Tab strip lives inside the editor column (to the right of
-                // the activity bar and workspace panel), not across the full
-                // window width. Tabs paint their own full-height chrome, so
-                // the strip frame carries no inner margin.
-                egui::Panel::top("tab_bar")
-                    .exact_size(crate::app::resolved_theme::TAB_STRIP_HEIGHT)
-                    .frame(egui::Frame::new().fill(self.theme_ctrl.chrome.chrome_bg))
-                    .show_inside(ui, |ui| {
-                        self.show_tab_bar(ui);
-                    });
-
-                if self.show_breadcrumb {
-                    egui::Panel::top("breadcrumb")
-                        .exact_size(crate::app::resolved_theme::BREADCRUMB_HEIGHT)
-                        .frame(
-                            egui::Frame::new()
-                                .fill(self.theme_ctrl.theme.bg_color)
-                                .inner_margin(egui::Margin::symmetric(10, 0)),
-                        )
-                        .show_inside(ui, |ui| {
-                            self.show_breadcrumb_strip(ui);
-                        });
-                }
-
-                // When the sidebar owns keyboard input, suppress the editor's
-                // per-frame `auto_focus` so it releases egui focus and arrow
-                // keys reach the sidebar's tree navigation. A click in the
-                // editor reclaims ownership below.
-                let sidebar_kbd_active = self.workspace_sidebar.kbd_active;
-                let response = {
-                    let doc = self.tabs.active_doc_mut();
-                    let mut editor = EditorWidget::new(
-                        doc,
-                        &self.theme_ctrl.theme,
-                        Some(&self.theme_ctrl.syntax_highlighter),
-                    );
-                    editor.word_wrap = self.word_wrap;
-                    editor.show_special_chars = self.show_special_chars;
-                    editor.show_line_numbers = self.show_line_numbers;
-                    editor.dialog_open = dialog_open;
-                    editor.modal_dialog_open = modal_dialog_open;
-                    editor.max_zoom_level = self.theme_ctrl.max_zoom_level;
-                    editor.bookmarks = Some(&self.bookmarks);
-                    editor.auto_focus = !sidebar_kbd_active;
-                    editor.show(ui)
-                };
-
-                self.editor_kbd_focus = response.has_focus();
-
-                // A click in the editor returns keyboard ownership to it, so
-                // sidebar arrow navigation stops and the editor receives keys.
-                self.reclaim_kbd_on_editor_click(&response);
-
-                response.context_menu(|ui| {
-                    self.show_editor_context_menu(ui);
-                });
+                self.render_single_pane(ui, dialog_open, modal_dialog_open);
             });
 
         // Synchronized scrolling: propagate user-initiated viewport
@@ -1918,34 +1909,23 @@ impl eframe::App for App {
         // Drag-and-drop hover overlay (painted on top of everything)
         self.paint_drop_overlay(&ctx);
 
-        self.handle_io_responses();
+        self.handle_io_and_finish_exit(&ctx);
         self.handle_print_responses();
 
         // Live file monitoring: check for external changes every second.
         // Pass in-flight saves so the app's own writes are not misread as
-        // external changes.
-        self.live_monitor.tick(
+        // external changes. A question that changed shows in the next pass.
+        let question_changed = self.live_monitor.tick(
             &mut self.tabs,
             &self.io_activity.pending_saves,
             self.max_file_size_bytes,
         );
+        if question_changed {
+            ctx.request_repaint();
+        }
 
         // Workspace filesystem watcher: apply pending events to the tree
         self.tick_workspace_watcher();
-
-        // Periodic flush of undo history + crash-safe session autosave. The
-        // autosave snapshots unsaved-buffer content (when it changed) so a
-        // hard abort before the next clean exit loses at most one interval of
-        // edits, instead of everything since the last clean exit.
-        if self.last_flush.elapsed() >= Duration::from_secs(FLUSH_INTERVAL_SECS) {
-            self.tabs.flush_all_history();
-            self.maybe_autosave_session();
-            self.maybe_persist_view_states();
-            self.last_flush = Instant::now();
-        }
-
-        // Auto-save file-backed documents
-        self.auto_save.tick(&mut self.tabs);
 
         self.problems_unread = crate::problem_log::unread_count();
 
@@ -1954,13 +1934,19 @@ impl eframe::App for App {
         // and the poll would never tick while idle otherwise.
         let system_poll_deadline = self.tick_system_theme_poll(&ctx);
 
-        let has_live_monitoring = self.tabs.documents.iter().any(|d| d.live_monitoring);
+        // A path waiting out the missing-file confirmation, or a pending
+        // missing-file question that closes on its own once the file is back,
+        // polls as often as live monitoring does.
+        let needs_file_poll = self.tabs.documents.iter().any(|d| {
+            d.live_monitoring
+                || d.external_change == Some(rust_pad_core::document::ExternalChange::Deleted)
+        }) || self.live_monitor.wants_poll_soon();
         let has_workspace_watcher = self.workspace_sidebar.watcher.is_some();
         let has_pending_io = self.io_activity.is_busy();
         let mut next_repaint = if has_pending_io {
             // Poll more frequently while I/O is in flight
             Duration::from_millis(100)
-        } else if has_live_monitoring || has_workspace_watcher {
+        } else if needs_file_poll || has_workspace_watcher {
             Duration::from_secs(1)
         } else if let Some(interval) = self.auto_save.repaint_interval() {
             interval.min(Duration::from_secs(FLUSH_INTERVAL_SECS))
@@ -1987,53 +1973,16 @@ impl eframe::App for App {
         // atomic snapshot, flagged as a clean shutdown. Shares the exact path
         // used by the periodic autosave and post-restore snapshot.
         self.run_session_snapshot(true);
+        self.report_exit_without_prompt();
 
-        let config = AppConfig {
-            current_theme: self.theme_ctrl.theme_mode.0.clone(),
-            current_zoom_level: self.theme_ctrl.default_zoom_level,
-            max_zoom_level: self.theme_ctrl.max_zoom_level,
-            word_wrap: self.word_wrap,
-            show_special_chars: self.show_special_chars,
-            show_line_numbers: self.show_line_numbers,
-            show_breadcrumb: self.show_breadcrumb,
-            restore_open_files: self.restore_open_files,
-            show_full_path_in_title: self.show_full_path_in_title,
-            font_size: self.theme_ctrl.theme.font_size,
-            default_extension: self.file_dialog.default_extension.clone(),
-            default_line_ending: self.tabs.default_line_ending.as_config_str().to_string(),
-            remember_last_folder: self.file_dialog.remember_last_folder,
-            default_work_folder: self.file_dialog.default_work_folder.clone(),
-            last_used_folder: self
-                .file_dialog
-                .last_used_folder
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            auto_save_enabled: self.auto_save.enabled,
-            auto_save_interval_secs: self.auto_save.interval_secs,
-            recent_files_enabled: self.recent_files.enabled,
-            recent_files_max_count: self.recent_files.max_count,
-            recent_files_cleanup: self.recent_files.cleanup,
-            recent_files: self.recent_files.to_config_strings(),
-            max_file_size_mb: self.max_file_size_bytes.map_or(0, |b| b / (1024 * 1024)),
-            copy_contents_warning_mb: self.copy_contents_warning_bytes / (1024 * 1024),
-            copy_contents_max_mb: self
-                .copy_contents_max_bytes
-                .map_or(0, |b| b / (1024 * 1024)),
-            session_content_max_kb: self.session_content_max_kb,
-            print_show_line_numbers: self.print_show_line_numbers,
-            sync_scroll_enabled: self.sync_scroll_enabled,
-            sync_scroll_horizontal: self.sync_scroll_horizontal,
-            workspace_sidebar_visible: self.workspace_sidebar.visible,
-            workspace_sidebar_width: self.workspace_sidebar.width,
-            show_hidden_files: self.workspace_sidebar.show_hidden,
-            window_geometry: self.exit_window_geometry(),
-            themes: self.theme_ctrl.available_themes.clone(),
-        };
+        let config = self.current_config();
         if self.config_save_blocked {
-            tracing::warn!("Config save suppressed: broken settings file could not be moved aside");
-        } else if let Err(e) = config.save(&self.config_path) {
-            crate::problem_log::warn_problem(&format!("Failed to save config on exit: {e}"));
+            tracing::warn!(
+                path = %self.config_path.display(),
+                "Settings not saved at exit: the settings file was left in place at load"
+            );
+        } else if let Err(e) = self.write_settings(config) {
+            crate::problem_log::warn_problem(&format!("Failed to save config on exit: {e:#}"));
         }
     }
 }
@@ -2081,8 +2030,8 @@ impl App {
         });
     }
 
-    /// The geometry persisted on exit: the last floating capture with the
-    /// live maximized flag folded in.
+    /// The geometry to save: the last floating capture with the live
+    /// maximized flag folded in.
     fn exit_window_geometry(&self) -> Option<rust_pad_config::WindowGeometry> {
         self.captured_geometry.map(|mut g| {
             g.maximized = self.window_maximized;
@@ -2174,6 +2123,7 @@ mod tests {
     use super::*;
     use crate::dialogs::{FindReplaceAction, SearchScope};
     use crate::editor::{EditorTheme, SyntaxHighlighter};
+    use crate::test_support::run_headless;
     use egui::Color32;
     use rust_pad_config::RecentFilesCleanup;
     use rust_pad_core::encoding::{LineEnding, TextEncoding};
@@ -2229,6 +2179,9 @@ mod tests {
             word_wrap: false,
             show_special_chars: false,
             show_line_numbers: true,
+            clickable_links: false,
+            link_launcher: |_| Ok(()),
+            context_menu_link: None,
             show_breadcrumb: true,
             breadcrumb_cache: breadcrumb::BreadcrumbCache::default(),
             restore_open_files: true,
@@ -2248,13 +2201,17 @@ mod tests {
             },
             config_path: std::path::PathBuf::from("rust-pad.json"),
             config_save_blocked: false,
+            settings_save: Default::default(),
             clipboard: None,
             dialog_state: DialogState::None,
             confirm_focus: 0,
+            deleted_prompt: None,
             folder_search_generation: 0,
             pending_find_nav: None,
             #[cfg(test)]
             test_pane_probe: Vec::new(),
+            #[cfg(test)]
+            test_single_pane_editor_rect: None,
             find_replace: FindReplaceDialog::new(),
             case_cycle: None,
             find_results: find_results::FindResultsPanel::default(),
@@ -2286,7 +2243,6 @@ mod tests {
             prev_active_tab: 0,
             editor_kbd_focus: false,
             prev_tab_count: 0,
-            closing_all: false,
             tab_drag: None,
             pane_tab_scroll_offset: [0.0; 2],
             pane_tabs_overflow: [false; 2],
@@ -2313,6 +2269,9 @@ mod tests {
             last_system_theme_poll: Instant::now(),
             system_theme_applied: String::new(),
             system_theme_poll_warned: false,
+            instance_dir: None,
+            pending_requests: std::collections::VecDeque::new(),
+            instance: crate::single_instance::InstanceRole::Standalone,
         }
     }
 
@@ -2346,7 +2305,13 @@ mod tests {
         app.tabs.active_doc_mut().insert_text("unsaved");
         app.request_close_tab(0);
         // Modified tab triggers confirm dialog
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::Tab
+            }
+        ));
         // Tab should still exist
         assert_eq!(app.tabs.tab_count(), 1);
     }
@@ -2413,7 +2378,7 @@ mod tests {
         info.maximized = Some(false);
         mutate(info);
         let mut f = Some(f);
-        let _ = ctx.run_ui(raw, |ui| {
+        run_headless(&ctx, raw, |ui| {
             if let Some(f) = f.take() {
                 f(app, ui.ctx());
             }
@@ -2902,7 +2867,10 @@ mod tests {
     #[test]
     fn test_is_dialog_open_confirm_close() {
         let mut app = test_app();
-        app.dialog_state = DialogState::ConfirmClose(0);
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::Tab,
+        };
         assert!(app.is_dialog_open());
     }
 
@@ -2955,7 +2923,10 @@ mod tests {
     #[test]
     fn test_is_modal_dialog_open_includes_confirm_close() {
         let mut app = test_app();
-        app.dialog_state = DialogState::ConfirmClose(0);
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::Tab,
+        };
         assert!(app.is_modal_dialog_open());
     }
 
@@ -2967,10 +2938,14 @@ mod tests {
     }
 
     #[test]
-    fn test_is_modal_dialog_open_includes_external_change_detected() {
+    fn test_is_modal_dialog_open_includes_external_change() {
         let mut app = test_app();
         assert!(!app.is_modal_dialog_open());
-        app.tabs.active_doc_mut().external_change_detected = true;
+        app.tabs.active_doc_mut().external_change =
+            Some(rust_pad_core::document::ExternalChange::Modified);
+        assert!(app.is_modal_dialog_open());
+        app.tabs.active_doc_mut().external_change =
+            Some(rust_pad_core::document::ExternalChange::Deleted);
         assert!(app.is_modal_dialog_open());
     }
 
@@ -3679,7 +3654,7 @@ mod tests {
         let mut app = test_app();
         // auto_save is disabled by default in test_app
         assert!(!app.auto_save.enabled);
-        assert!(!app.auto_save.tick(&mut app.tabs));
+        assert!(!app.auto_save.tick(&mut app.tabs, &[]));
     }
 
     #[test]
@@ -3689,7 +3664,7 @@ mod tests {
         app.tabs.active_doc_mut().modified = true;
         app.auto_save.enabled = true;
         app.auto_save.interval_secs = 0; // trigger immediately
-        app.auto_save.tick(&mut app.tabs);
+        app.auto_save.tick(&mut app.tabs, &[]);
         // No file_path, so auto_save should skip; doc still modified
         assert!(app.tabs.active_doc().modified);
     }
@@ -5816,8 +5791,13 @@ mod tests {
         // Unmodified tab is closed, modified tab remains with ConfirmClose
         assert_eq!(app.tabs.tab_count(), 1);
         assert!(app.tabs.active_doc().modified);
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
-        assert!(app.closing_all);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
     }
 
     #[test]
@@ -5834,65 +5814,61 @@ mod tests {
         app.close_all_tabs();
         // All 3 are modified, first one prompted
         assert_eq!(app.tabs.tab_count(), 3);
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(0)));
-        assert!(app.closing_all);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                idx: 0,
+                scope: CloseScope::All
+            }
+        ));
 
         // Simulate "Discard" for tab 0
         app.cleanup_session_for_tab(0);
         app.tabs.close_tab(0);
         app.dialog_state = DialogState::None;
-        app.continue_close_all();
+        app.continue_close(CloseScope::All);
 
         // Should prompt for the next modified tab
         assert_eq!(app.tabs.tab_count(), 2);
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(_)));
-        assert!(app.closing_all);
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                scope: CloseScope::All,
+                ..
+            }
+        ));
 
         // Simulate "Discard" for next tab
-        let DialogState::ConfirmClose(idx) = app.dialog_state else {
+        let DialogState::ConfirmClose { idx, .. } = app.dialog_state else {
             panic!("expected ConfirmClose");
         };
         app.cleanup_session_for_tab(idx);
         app.tabs.close_tab(idx);
         app.dialog_state = DialogState::None;
-        app.continue_close_all();
+        app.continue_close(CloseScope::All);
 
         // Should prompt for the last modified tab
-        assert!(matches!(app.dialog_state, DialogState::ConfirmClose(_)));
+        assert!(matches!(
+            app.dialog_state,
+            DialogState::ConfirmClose {
+                scope: CloseScope::All,
+                ..
+            }
+        ));
 
         // Simulate "Discard" for last tab
-        let DialogState::ConfirmClose(idx) = app.dialog_state else {
+        let DialogState::ConfirmClose { idx, .. } = app.dialog_state else {
             panic!("expected ConfirmClose");
         };
         app.cleanup_session_for_tab(idx);
         app.tabs.close_tab(idx);
         app.dialog_state = DialogState::None;
-        app.continue_close_all();
+        app.continue_close(CloseScope::All);
 
-        // All done: single blank tab, closing_all cleared
+        // All done: single blank tab, no prompt
         assert_eq!(app.tabs.tab_count(), 1);
         assert!(!app.tabs.active_doc().modified);
-        assert!(!app.closing_all);
         assert!(matches!(app.dialog_state, DialogState::None));
-    }
-
-    #[test]
-    fn test_close_all_cancel_stops_chain() {
-        let mut app = test_app();
-        app.tabs.active_doc_mut().insert_text("mod1");
-        app.new_tab();
-        app.tabs.active_doc_mut().insert_text("mod2");
-
-        app.close_all_tabs();
-        assert!(app.closing_all);
-
-        // Simulate "Cancel"
-        app.dialog_state = DialogState::None;
-        app.closing_all = false;
-
-        // Chain should be stopped; no more prompts
-        assert!(!app.closing_all);
-        assert_eq!(app.tabs.tab_count(), 2);
     }
 
     // ── Save a Copy ──────────────────────────────────────────────────
@@ -5998,16 +5974,15 @@ mod tests {
         app.close_all_tabs();
         // No modified tabs → everything closes, no dialog
         assert_eq!(app.tabs.tab_count(), 1);
-        assert!(!app.closing_all);
         assert!(matches!(app.dialog_state, DialogState::None));
     }
 
     #[test]
-    fn test_continue_close_all_noop_when_not_closing() {
+    fn test_continue_close_tab_scope_is_noop() {
         let mut app = test_app();
-        assert!(!app.closing_all);
+        app.tabs.active_doc_mut().insert_text("unsaved");
 
-        app.continue_close_all();
+        app.continue_close(CloseScope::Tab);
         // Should be a no-op
         assert!(matches!(app.dialog_state, DialogState::None));
     }
@@ -6077,7 +6052,6 @@ mod tests {
             app.tabs.documents.iter().any(|d| d.title == "pinned_clean"),
             "pinned tab must survive close_all_tabs"
         );
-        assert!(!app.closing_all);
         assert!(matches!(app.dialog_state, DialogState::None));
     }
 
@@ -6094,8 +6068,11 @@ mod tests {
 
         app.close_all_tabs();
         // Pinned modified tab is NOT prompted for; the unpinned modified tab is.
-        assert!(app.closing_all);
-        let DialogState::ConfirmClose(idx) = app.dialog_state else {
+        let DialogState::ConfirmClose {
+            idx,
+            scope: CloseScope::All,
+        } = app.dialog_state
+        else {
             panic!("expected ConfirmClose");
         };
         assert!(
@@ -6196,13 +6173,14 @@ mod tests {
     #[test]
     fn test_escape_closes_confirm_close_first() {
         let mut app = test_app();
-        app.dialog_state = DialogState::ConfirmClose(0);
-        app.closing_all = true;
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::All,
+        };
         app.settings_open = true;
 
         assert!(app.handle_escape_shortcut(egui::Key::Escape));
         assert!(matches!(app.dialog_state, DialogState::None));
-        assert!(!app.closing_all);
         // Settings should still be open; only one dialog per press
         assert!(app.settings_open);
     }
@@ -6312,8 +6290,10 @@ mod tests {
     fn test_escape_full_priority_chain() {
         let mut app = test_app();
         // Set up everything at once
-        app.dialog_state = DialogState::ConfirmClose(0);
-        app.closing_all = true;
+        app.dialog_state = DialogState::ConfirmClose {
+            idx: 0,
+            scope: CloseScope::All,
+        };
         app.settings_open = true;
         app.about_open = true;
         app.problems_open = true;
@@ -6323,7 +6303,6 @@ mod tests {
         // 1st Escape: ConfirmClose
         app.handle_escape_shortcut(egui::Key::Escape);
         assert!(matches!(app.dialog_state, DialogState::None));
-        assert!(!app.closing_all);
         assert!(app.settings_open);
 
         // 2nd Escape: Settings
@@ -6385,21 +6364,18 @@ mod tests {
     }
 
     #[test]
-    fn test_refresh_problem_count_without_store() {
-        // Originally asserted `problems_unread == 0` on the assumption that
-        // the global store was never initialised inside the test binary.
-        // The `complete_copy_contents_*` tests now call
-        // `problem_log::init_for_tests`, so a parallel test may have
-        // populated the store. The contract under test is simply that
-        // `refresh_problem_count` reads the count without panicking and
-        // overwrites the stale `problems_unread = 99` to whatever the
-        // store reports.
+    fn refresh_problem_count_stale_value_becomes_live_unread_count() {
         let mut app = test_app();
-        app.problems_unread = 99;
+        app.problems_unread = usize::MAX;
+        let before = crate::problem_log::unread_count();
+
         app.refresh_problem_count();
+
+        let after = crate::problem_log::unread_count();
         assert!(
-            app.problems_unread < 99,
-            "refresh must overwrite the stale sentinel (99) with the live count",
+            (before..=after).contains(&app.problems_unread),
+            "refresh must set problems_unread to the live count: got {}, live count {before} before and {after} after",
+            app.problems_unread,
         );
     }
 
@@ -6416,7 +6392,7 @@ mod tests {
     // serialise these four tests on a dedicated mutex (no serial_test
     // dep) and use snapshot/records_since to filter out noise from any
     // other tests in the same binary. `init_for_tests` is idempotent:
-    // first call wins, later calls reuse the same temp-backed store.
+    // first call wins, later calls reuse the same in-memory store.
 
     use std::sync::Mutex;
     static COPY_CONTENTS_TEST_LOCK: Mutex<()> = Mutex::new(());

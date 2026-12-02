@@ -87,6 +87,14 @@ fn is_unread_bytes(bytes: &[u8]) -> bool {
     bytes.len() > 8 && bytes[8] == 0
 }
 
+/// Returns the largest entry id in `table`, or 0 when the table is empty.
+fn newest_entry_id(table: &impl ReadableTable<u64, &'static [u8]>) -> Result<u64> {
+    let newest = table
+        .last()
+        .context("Failed to read the newest problem-log entry")?;
+    Ok(newest.map_or(0, |(key, _)| key.value()))
+}
+
 impl ProblemStore {
     /// Returns the default problem-log database path in the platform-standard
     /// data directory.
@@ -99,39 +107,47 @@ impl ProblemStore {
     /// Creates the parent directory if it does not exist. Seeds the in-process
     /// ID counter from the maximum existing entry ID so that new entries never
     /// collide with old ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database cannot be opened, the table cannot be
+    /// created, the newest entry cannot be read, or the stored ids are
+    /// exhausted.
     pub fn open(path: &Path) -> Result<Self> {
         let db = open_or_create_db(path, "problem-log")?;
+        Self::from_database(db)
+    }
 
-        // Create the table if it doesn't exist yet.
+    /// Creates the problems table in `db` if needed and seeds the ID counter
+    /// from the newest stored entry, in one write transaction.
+    ///
+    /// Sets no file permissions; [`ProblemStore::open`] is the constructor
+    /// that restricts the database file to its owner on Unix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write transaction cannot begin or commit, the
+    /// table cannot be created, the newest entry cannot be read, or the
+    /// stored ids are exhausted.
+    pub fn from_database(db: Database) -> Result<Self> {
         let write_txn = db
             .begin_write()
             .context("Failed to begin initial problem-log write transaction")?;
-        {
-            let _ = write_txn
+        let next_id = {
+            let table = write_txn
                 .open_table(PROBLEM_TABLE)
                 .context("Failed to create problems table")?;
-        }
+            newest_entry_id(&table)?
+                .checked_add(1)
+                .context("Problem-log ids are exhausted")?
+        };
         write_txn
             .commit()
             .context("Failed to commit initial problem-log transaction")?;
 
-        // Seed the ID counter from the highest existing key.
-        let read_txn = db
-            .begin_read()
-            .context("Failed to begin read transaction for ID seed")?;
-        let table = read_txn
-            .open_table(PROBLEM_TABLE)
-            .context("Failed to open problems table for ID seed")?;
-        let max_id = table
-            .iter()
-            .ok()
-            .and_then(|mut iter| iter.next_back())
-            .and_then(|entry| entry.ok().map(|(k, _)| k.value()))
-            .unwrap_or(0);
-
         Ok(Self {
             db,
-            next_id: AtomicU64::new(max_id + 1),
+            next_id: AtomicU64::new(next_id),
         })
     }
 
@@ -193,20 +209,14 @@ impl ProblemStore {
     /// Marks all entries as read.
     pub fn mark_all_as_read(&self) -> Result<()> {
         write_table!(self.db, PROBLEM_TABLE, |table| {
-            let unread: Vec<(u64, Vec<u8>)> = table
-                .iter()
-                .context("Failed to iterate problems")?
-                .filter_map(|item| {
-                    let (k, v) = item.ok()?;
-                    let id = k.value();
-                    let bytes: Vec<u8> = v.value().to_vec();
-                    if is_unread_bytes(&bytes) {
-                        Some((id, bytes))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut unread: Vec<(u64, Vec<u8>)> = Vec::new();
+            for item in table.iter().context("Failed to iterate problems")? {
+                let (k, v) = item.context("Failed to read problem entry")?;
+                let bytes = v.value().to_vec();
+                if is_unread_bytes(&bytes) {
+                    unread.push((k.value(), bytes));
+                }
+            }
 
             for (id, old_bytes) in &unread {
                 if let Some(entry) = decode_entry(*id, old_bytes) {
@@ -224,11 +234,8 @@ impl ProblemStore {
     pub fn unread_count(&self) -> Result<usize> {
         read_table!(self.db, PROBLEM_TABLE, |table| {
             let mut count = 0usize;
-            for (_, v) in table
-                .iter()
-                .context("Failed to iterate problems")?
-                .flatten()
-            {
+            for item in table.iter().context("Failed to iterate problems")? {
+                let (_, v) = item.context("Failed to read problem entry")?;
                 if is_unread_bytes(v.value()) {
                     count += 1;
                 }
@@ -243,8 +250,9 @@ impl ProblemStore {
             let keys: Vec<u64> = table
                 .iter()
                 .context("Failed to iterate problems")?
-                .filter_map(|item| item.ok().map(|(k, _)| k.value()))
-                .collect();
+                .map(|item| item.map(|(k, _)| k.value()))
+                .collect::<std::result::Result<_, _>>()
+                .context("Failed to read problem entry")?;
 
             for key in &keys {
                 let _ = table.remove(*key);
@@ -257,6 +265,7 @@ impl ProblemStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_storage::SharedMemoryStorage;
     use tempfile::TempDir;
 
     fn open_test_store() -> (ProblemStore, TempDir) {
@@ -264,6 +273,106 @@ mod tests {
         let db_path = dir.path().join("test-problems.redb");
         let store = ProblemStore::open(&db_path).expect("open problem store");
         (store, dir)
+    }
+
+    fn insert_raw_entries(db: &Database, ids: &[u64]) {
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(PROBLEM_TABLE).unwrap();
+            for id in ids {
+                let bytes = encode_entry(0, false, "seeded");
+                table.insert(*id, bytes.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    fn ids_and_messages(store: &ProblemStore) -> Vec<(u64, String)> {
+        let mut pairs: Vec<(u64, String)> = store
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.id, entry.message))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[test]
+    fn newest_entry_id_returns_largest_key() {
+        let db = SharedMemoryStorage::new().open_database().unwrap();
+        insert_raw_entries(&db, &[3, 7, 5]);
+        let txn = db.begin_write().unwrap();
+        let table = txn.open_table(PROBLEM_TABLE).unwrap();
+
+        let newest = newest_entry_id(&table).unwrap();
+
+        assert_eq!(newest, 7);
+    }
+
+    #[test]
+    fn newest_entry_id_is_zero_for_an_empty_table() {
+        let db = SharedMemoryStorage::new().open_database().unwrap();
+        let txn = db.begin_write().unwrap();
+        let table = txn.open_table(PROBLEM_TABLE).unwrap();
+
+        let newest = newest_entry_id(&table).unwrap();
+
+        assert_eq!(newest, 0);
+    }
+
+    #[test]
+    fn newest_entry_id_fails_when_the_storage_read_fails() {
+        let storage = SharedMemoryStorage::new();
+        let db = storage.open_database().unwrap();
+        insert_raw_entries(&db, &[1, 2, 3]);
+        let txn = db.begin_write().unwrap();
+        let table = txn.open_table(PROBLEM_TABLE).unwrap();
+
+        storage.fail_reads(true);
+        let result = newest_entry_id(&table);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn open_fails_when_ids_are_exhausted() {
+        let storage = SharedMemoryStorage::new();
+        let db = storage.open_database().unwrap();
+        insert_raw_entries(&db, &[u64::MAX]);
+        drop(db);
+
+        let result = ProblemStore::from_database(storage.open_database().unwrap());
+
+        assert!(result.unwrap_err().to_string().contains("exhausted"));
+    }
+
+    #[test]
+    fn reopen_after_a_failed_open_keeps_entries() {
+        let storage = SharedMemoryStorage::new();
+        {
+            let store = ProblemStore::from_database(storage.open_database().unwrap()).unwrap();
+            store.add_entry("one").unwrap();
+            store.add_entry("two").unwrap();
+            store.add_entry("three").unwrap();
+        }
+        let db = storage.open_database().unwrap();
+        storage.fail_reads(true);
+        assert!(ProblemStore::from_database(db).is_err());
+        storage.fail_reads(false);
+
+        let store = ProblemStore::from_database(storage.open_database().unwrap()).unwrap();
+        store.add_entry("four").unwrap();
+
+        assert_eq!(
+            ids_and_messages(&store),
+            vec![
+                (1, "one".to_string()),
+                (2, "two".to_string()),
+                (3, "three".to_string()),
+                (4, "four".to_string()),
+            ]
+        );
     }
 
     #[test]

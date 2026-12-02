@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
+use rust_pad_ui::single_instance;
 
 /// A cross-platform text editor built with Rust and egui.
 #[derive(Parser, Debug)]
@@ -79,6 +80,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -90,21 +92,45 @@ fn main() -> Result<()> {
     // Raise the fd soft limit before opening any files or filesystem watchers.
     raise_fd_limit();
 
-    // Initialize the global problem-log store before anything else so that
-    // startup errors can be captured.
-    rust_pad_ui::problem_log::init(cli.portable);
-
-    // Install a panic hook that logs to the problem store so users can see
-    // crash information in Help > Problems after a restart.
-    rust_pad_ui::problem_log::install_panic_hook();
-
-    // Peek the saved window geometry with a pure read; the App owns the real
-    // config load (with its create/backup side effects) later.
     let config_path = if cli.portable {
         rust_pad_config::paths::portable_config_file_path()
     } else {
         rust_pad_config::AppConfig::config_path()
     };
+
+    // Single instance runs before any database opens, so a launch handed to
+    // the running window exits without touching them. Only the platform data
+    // directory takes part; portable mode never does.
+    let instance_dir = if cli.portable {
+        None
+    } else {
+        rust_pad_config::paths::platform_data_dir()
+    };
+    let launch = single_instance::resolve_launch(
+        rust_pad_config::AppConfig::peek_single_instance(&config_path),
+        instance_dir.as_deref(),
+        || single_instance::build_request(&cli.files, cli.new_file.clone()),
+        || rust_pad_config::AppConfig::peek_single_instance(&config_path),
+        single_instance::ForwardTiming::default(),
+    );
+    let window = match launch {
+        single_instance::Launch::HandedOff => return Ok(()),
+        single_instance::Launch::Open(window) => window,
+    };
+
+    // Initialize the global problem-log store before anything else so that
+    // startup errors can be captured.
+    rust_pad_ui::problem_log::init(cli.portable, window.took_over_from_exiting_window);
+
+    // Install a panic hook that logs to the problem store so users can see
+    // crash information in Help > Problems after a restart.
+    rust_pad_ui::problem_log::install_panic_hook();
+
+    // Started after the problem log so the reader can report to it.
+    let instance = window.into_role();
+
+    // Peek the saved window geometry with a pure read; the App owns the real
+    // config load (with its create/backup side effects) later.
     let geometry = rust_pad_config::AppConfig::peek_window_geometry(&config_path);
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/logo2.png"))
@@ -145,6 +171,8 @@ fn main() -> Result<()> {
         new_file_text: cli.new_file,
         portable: cli.portable,
         restored_position,
+        instance,
+        instance_dir,
     };
 
     let native_options = eframe::NativeOptions {

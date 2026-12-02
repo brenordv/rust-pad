@@ -15,7 +15,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use bincode::Options;
-use redb::Database;
+#[cfg(all(unix, not(target_os = "macos")))]
+use redb::{backends::FileBackend, Builder};
+use redb::{Database, DatabaseError};
 use serde::de::DeserializeOwned;
 
 /// Creates parent directories (if needed), opens (or creates) the redb
@@ -34,17 +36,81 @@ pub(crate) fn open_or_create_db(path: &Path, label: &str) -> Result<Database> {
         }
     }
 
-    let db = Database::create(path)
+    let db = create_database(path)
         .with_context(|| format!("Failed to open {label} database: {}", path.display()))?;
     crate::permissions::set_owner_only_file_permissions(path);
 
     Ok(db)
 }
 
+/// Opens (or creates) the redb database at `path` with
+/// [`Database::create`]: a missing or empty file gets a new database.
+///
+/// # Errors
+///
+/// Returns the error from `Database::create`, including
+/// [`DatabaseError::DatabaseAlreadyOpen`] while another handle holds the
+/// file.
+#[cfg(not(unix))]
+pub fn create_database(path: &Path) -> Result<Database, DatabaseError> {
+    Database::create(path)
+}
+
+/// Opens (or creates) the redb database at `path` as [`Database::create`]
+/// does: a missing or empty file gets a new database. A missing file is
+/// created owner-only (0600).
+///
+/// # Errors
+///
+/// Returns an I/O error if the file can't be opened, and otherwise the
+/// error redb's open returns, including
+/// [`DatabaseError::DatabaseAlreadyOpen`] while another handle holds the
+/// file.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn create_database(path: &Path) -> Result<Database, DatabaseError> {
+    let file = crate::permissions::open_owner_only(path)?;
+    Builder::new().create_with_backend(FileBackend::new(file))
+}
+
+/// Opens (or creates) the redb database at `path` as [`Database::create`]
+/// does: a missing or empty file gets a new database. A missing file is
+/// created owner-only (0600).
+///
+/// The database's syncs fall back to a plain `fsync` where the file system
+/// refuses the full flush macOS asks for (an SMB share), so its commits
+/// still work there.
+///
+/// # Errors
+///
+/// Returns an I/O error if the file can't be opened, its handle cloned, or
+/// the file locked at all (the database isn't opened without a lock), and
+/// otherwise the error redb's open returns, including
+/// [`DatabaseError::DatabaseAlreadyOpen`] while another handle holds the
+/// file.
+#[cfg(target_os = "macos")]
+pub fn create_database(path: &Path) -> Result<Database, DatabaseError> {
+    crate::redb_sync_fallback::create_with_sync_fallback(path)
+}
+
+/// Returns `true` when `error` comes from opening a redb database that
+/// another handle already holds open (another rust-pad process, usually).
+pub fn is_held_elsewhere(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<redb::DatabaseError>(),
+            Some(redb::DatabaseError::DatabaseAlreadyOpen)
+        )
+    })
+}
+
 /// Opens a read transaction and table, binding the table to `$table`.
 ///
 /// The body block has access to the table and should return a `Result<T>`.
 /// Any `?` inside the body propagates out of the enclosing function.
+///
+/// The body's value is bound to a local before the block ends. Access guards
+/// borrow the table, and a temporary guard in the body's tail expression
+/// would otherwise be dropped after the table it borrows.
 ///
 /// # Example
 /// ```ignore
@@ -64,7 +130,8 @@ macro_rules! read_table {
         let $table = __read_txn
             .open_table($table_def)
             .context("Failed to open table")?;
-        $body
+        let __result = $body;
+        __result
     }};
 }
 pub(crate) use read_table;
@@ -149,6 +216,32 @@ mod tests {
     }
 
     #[test]
+    fn is_held_elsewhere_finds_database_already_open_under_context() {
+        let error = anyhow::Error::new(redb::DatabaseError::DatabaseAlreadyOpen)
+            .context("Failed to open problem-log database");
+
+        assert!(is_held_elsewhere(&error));
+    }
+
+    #[test]
+    fn is_held_elsewhere_is_false_for_other_errors() {
+        let error = anyhow::anyhow!("disk full").context("Failed to open session database");
+
+        assert!(!is_held_elsewhere(&error));
+    }
+
+    #[test]
+    fn is_held_elsewhere_is_true_for_a_second_open_of_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.redb");
+        let _first = open_or_create_db(&path, "test").unwrap();
+
+        let second = open_or_create_db(&path, "test");
+
+        assert!(is_held_elsewhere(&second.unwrap_err()));
+    }
+
+    #[test]
     fn deserialize_record_roundtrip_succeeds() {
         let bytes = fixint_serialize(&("hello".to_string(), 42u32));
         let decoded: Option<(String, u32)> = deserialize_record(&bytes, 1024, "test");
@@ -203,5 +296,38 @@ mod tests {
         let garbage = [0xFFu8, 0xFF, 0xFF, 0xFF];
         let decoded: Option<(String, u32)> = deserialize_record(&garbage, 1024, "test");
         assert!(decoded.is_none());
+    }
+
+    #[cfg(unix)]
+    mod owner_only_store_files {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::*;
+
+        fn mode_of(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn create_database_creates_an_owner_only_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("new.redb");
+
+            let _db = create_database(&path).unwrap();
+
+            assert_eq!(mode_of(&path), 0o600);
+        }
+
+        #[test]
+        fn open_or_create_db_makes_an_existing_looser_store_file_owner_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("existing.redb");
+            drop(create_database(&path).unwrap());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let _db = open_or_create_db(&path, "test").unwrap();
+
+            assert_eq!(mode_of(&path), 0o600);
+        }
     }
 }

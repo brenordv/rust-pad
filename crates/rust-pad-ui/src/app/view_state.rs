@@ -67,7 +67,11 @@ impl App {
             last_used_unix_ms: chrono::Utc::now().timestamp_millis(),
         };
         if let Err(e) = store.save(&key, &state) {
-            tracing::warn!("Failed to save view-state for '{}': {e}", path.display());
+            tracing::warn!(
+                path = %path.display(),
+                error = %format!("{e:#}"),
+                "Failed to save view-state"
+            );
         }
     }
 

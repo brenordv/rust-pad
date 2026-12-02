@@ -10,7 +10,7 @@
 //! private keys). Log only metadata: path, length, rejection reason.
 
 use super::App;
-use crate::app::workspace_ops::is_valid_simple_name;
+use crate::app::workspace_ops::{is_valid_simple_name, INVALID_NAME_RULE};
 
 /// Distinguishes "this string is a file or folder path" from "this string is
 /// arbitrary file content". The two cases need different sanitization:
@@ -192,9 +192,7 @@ impl App {
             }
         };
         let Some(sanitized) = sanitize_clipboard_for_filename(&text) else {
-            crate::problem_log::warn_problem(
-                "Pasted text rejected: not a valid file or folder name.",
-            );
+            crate::problem_log::warn_problem(&format!("Pasted text rejected: {INVALID_NAME_RULE}"));
             return;
         };
         ctx.input_mut(|i| i.events.push(egui::Event::Paste(sanitized)));
@@ -260,6 +258,16 @@ mod tests {
         assert_eq!(sanitize_clipboard_for_filename("/etc/passwd"), None);
         assert_eq!(sanitize_clipboard_for_filename("a/b"), None);
         assert_eq!(sanitize_clipboard_for_filename("C:\\Win"), None);
+    }
+
+    #[test]
+    fn sanitize_rejects_a_pasted_name_with_a_colon() {
+        assert_eq!(sanitize_clipboard_for_filename("notes:v2"), None);
+    }
+
+    #[test]
+    fn sanitize_rejects_a_pasted_name_ending_in_a_dot() {
+        assert_eq!(sanitize_clipboard_for_filename("report."), None);
     }
 
     #[test]

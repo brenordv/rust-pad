@@ -14,7 +14,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::db_helpers::{deserialize_record, open_or_create_db, read_table, write_table};
@@ -138,88 +140,66 @@ impl ViewStateStore {
     /// Saves `state` under `key`. Prunes the oldest entries when the
     /// total count exceeds [`VIEW_STATE_ENTRY_CAP`].
     ///
+    /// The insert and the prune share one write transaction, so a failed
+    /// prune leaves the store as it was.
+    ///
     /// # Errors
     ///
-    /// Returns an error if serialization or the redb write fails.
+    /// Returns an error if serialization, the insert, the prune, or the
+    /// commit fails.
     pub fn save(&self, key: &str, state: &ViewState) -> Result<()> {
         let bytes = bincode::serialize(state).context("Failed to serialize view-state")?;
 
-        write_table!(self.db, VIEW_STATE_TABLE, |table| {
+        let pruned = write_table!(self.db, VIEW_STATE_TABLE, |table| {
             table
                 .insert(key, bytes.as_slice())
                 .context("Failed to insert view-state entry")?;
-            anyhow::Ok(())
+            let pruned = prune_over_cap(&mut table)?;
+            anyhow::Ok(pruned)
         })?;
 
-        self.prune_if_over_cap()?;
-        Ok(())
-    }
-
-    /// If the entry count exceeds [`VIEW_STATE_ENTRY_CAP`], deletes the
-    /// 10% oldest entries by `last_used_unix_ms`.
-    fn prune_if_over_cap(&self) -> Result<()> {
-        let count = self.entry_count()?;
-        if count <= VIEW_STATE_ENTRY_CAP {
-            return Ok(());
+        if pruned > 0 {
+            tracing::debug!(removed = pruned, "Pruned stale view-state entries");
         }
-
-        let mut entries = self.list_entries()?;
-        entries.sort_by_key(|(_, state)| state.last_used_unix_ms);
-        let drop_count = (count / 10).max(1);
-        let to_remove: Vec<String> = entries
-            .into_iter()
-            .take(drop_count)
-            .map(|(k, _)| k)
-            .collect();
-
-        write_table!(self.db, VIEW_STATE_TABLE, |table| {
-            for key in &to_remove {
-                let _ = table.remove(key.as_str());
-            }
-            anyhow::Ok(())
-        })?;
-
-        tracing::debug!(
-            "ViewStateStore pruned {removed} stale entries (count was {count})",
-            removed = to_remove.len(),
-        );
         Ok(())
     }
+}
 
-    /// Returns the number of entries currently in the table.
-    fn entry_count(&self) -> Result<usize> {
-        read_table!(self.db, VIEW_STATE_TABLE, |table| {
-            let n = table.len().context("Failed to count view-state entries")?;
-            Ok(usize::try_from(n).unwrap_or(usize::MAX))
-        })
+/// When `table` holds more than [`VIEW_STATE_ENTRY_CAP`] entries, removes the
+/// oldest tenth by `last_used_unix_ms` and returns how many were removed.
+///
+/// A record that doesn't decode sorts before every valid one, so it is
+/// removed first.
+fn prune_over_cap(table: &mut Table<'_, &'static str, &'static [u8]>) -> Result<usize> {
+    let count = table.len().context("Failed to count view-state entries")?;
+    if count <= VIEW_STATE_ENTRY_CAP as u64 {
+        return Ok(0);
     }
 
-    /// Reads every `(key, ViewState)` pair currently in the table.
-    /// Used internally for prune; not exposed publicly because callers
-    /// should look up by key rather than scan.
-    fn list_entries(&self) -> Result<Vec<(String, ViewState)>> {
-        read_table!(self.db, VIEW_STATE_TABLE, |table| {
-            let mut out = Vec::new();
-            for entry in table.iter().context("Failed to iterate view-state table")? {
-                let (k, v) = match entry {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        tracing::warn!("Skipping unreadable view-state entry: {e}");
-                        continue;
-                    }
-                };
-                let key = k.value().to_string();
-                if let Some(state) = deserialize_record::<ViewState>(
-                    v.value(),
-                    MAX_VIEW_STATE_BYTES,
-                    "view-state entry",
-                ) {
-                    out.push((key, state));
-                }
-            }
-            Ok(out)
+    let mut entries: Vec<(String, i64)> = table
+        .iter()
+        .context("Failed to iterate view-state table")?
+        .map(|entry| {
+            entry.map(|(key, value)| (key.value().to_string(), last_used_or_min(value.value())))
         })
+        .collect::<std::result::Result<_, _>>()
+        .context("Failed to read view-state entry")?;
+    entries.sort_by_key(|(_, last_used)| *last_used);
+
+    let drop_count = (entries.len() / 10).max(1);
+    for (key, _) in entries.iter().take(drop_count) {
+        table
+            .remove(key.as_str())
+            .context("Failed to remove a pruned view-state entry")?;
     }
+    Ok(drop_count)
+}
+
+/// Returns the record's `last_used_unix_ms`, or `i64::MIN` when it doesn't
+/// decode.
+fn last_used_or_min(bytes: &[u8]) -> i64 {
+    deserialize_record::<ViewState>(bytes, MAX_VIEW_STATE_BYTES, "view-state entry")
+        .map_or(i64::MIN, |state| state.last_used_unix_ms)
 }
 
 #[cfg(test)]
@@ -242,6 +222,76 @@ mod tests {
             cursor_col: col,
             last_used_unix_ms: 1,
         }
+    }
+
+    fn used_at(last_used_unix_ms: i64) -> ViewState {
+        ViewState {
+            last_used_unix_ms,
+            ..ViewState::default()
+        }
+    }
+
+    fn fill_with_entries(store: &ViewStateStore, count: usize) {
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(VIEW_STATE_TABLE).unwrap();
+            for i in 0..count {
+                let bytes = bincode::serialize(&used_at(i as i64)).unwrap();
+                table
+                    .insert(format!("/file/{i}").as_str(), bytes.as_slice())
+                    .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    fn insert_raw(store: &ViewStateStore, key: &str, bytes: &[u8]) {
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(VIEW_STATE_TABLE).unwrap();
+            table.insert(key, bytes).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    fn contains_key(store: &ViewStateStore, key: &str) -> bool {
+        let txn = store.db.begin_read().unwrap();
+        let table = txn.open_table(VIEW_STATE_TABLE).unwrap();
+        let found = table.get(key).unwrap().is_some();
+        found
+    }
+
+    fn entry_count(store: &ViewStateStore) -> u64 {
+        let txn = store.db.begin_read().unwrap();
+        let table = txn.open_table(VIEW_STATE_TABLE).unwrap();
+        table.len().unwrap()
+    }
+
+    #[test]
+    fn save_over_cap_prunes_below_cap_and_keeps_the_saved_entry() {
+        let (store, _dir) = open_test_store();
+        fill_with_entries(&store, VIEW_STATE_ENTRY_CAP);
+
+        store
+            .save("/newest", &used_at(VIEW_STATE_ENTRY_CAP as i64))
+            .unwrap();
+
+        assert!(entry_count(&store) < VIEW_STATE_ENTRY_CAP as u64);
+        assert!(store.load("/newest").unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_removes_an_undecodable_record_before_valid_ones() {
+        let (store, _dir) = open_test_store();
+        fill_with_entries(&store, VIEW_STATE_ENTRY_CAP);
+        insert_raw(&store, "/corrupt", &[0xFF, 0xFF, 0xFF]);
+
+        store
+            .save("/newest", &used_at(VIEW_STATE_ENTRY_CAP as i64))
+            .unwrap();
+
+        assert!(!contains_key(&store, "/corrupt"));
+        assert!(contains_key(&store, "/file/99"));
     }
 
     #[test]

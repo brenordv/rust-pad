@@ -277,7 +277,8 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Removes one level of indentation from the current line.
+    /// Removes one level of indentation from the current line, as one undo
+    /// step.
     fn dedent_line(&mut self) {
         let line_idx = self.doc.cursor.position.line;
         let style = self.doc.indent_style;
@@ -285,6 +286,7 @@ impl<'a> EditorWidget<'a> {
             rust_pad_core::line_ops::leading_indent_removable(&self.doc.buffer, line_idx, &style);
         if removed > 0 {
             let line_start = self.doc.buffer.line_to_char(line_idx).unwrap_or(0);
+            let snapshot = self.doc.snapshot_for_undo();
             if self
                 .doc
                 .buffer
@@ -292,7 +294,7 @@ impl<'a> EditorWidget<'a> {
                 .is_ok()
             {
                 self.doc.cursor.position.col = self.doc.cursor.position.col.saturating_sub(removed);
-                self.doc.modified = true;
+                self.doc.record_undo_from_snapshot(snapshot);
             }
         }
     }
@@ -303,10 +305,12 @@ impl<'a> EditorWidget<'a> {
 /// `Cursor::move_down`: it early-returns at the first/last visual line, keeps a
 /// sticky column, and clamps the column to the target segment's length.
 ///
-/// The sticky column reuses `Cursor::desired_col`. The *desired visual column*
-/// is `desired % chars_per_visual_line`; `desired` itself is preserved across
-/// consecutive presses (exactly as the logical moves do), so the original
-/// visual column survives passing through shorter segments.
+/// The sticky column reuses `Cursor::desired_col`, set on the first press to
+/// [`WrapMap::sticky_col`] of the caret (its column on a line of one-cell
+/// chars). The *desired visual column* is `desired % chars_per_visual_line`;
+/// `desired` itself is preserved across consecutive presses (exactly as the
+/// logical moves do), so the original visual column survives passing through
+/// shorter segments.
 fn move_cursor_visual(cursor: &mut Cursor, buffer: &TextBuffer, wm: &WrapMap, up: bool) {
     let cur_visual = wm.position_to_visual_line(cursor.position.line, cursor.position.col);
     let target_visual = if up {
@@ -321,22 +325,31 @@ fn move_cursor_visual(cursor: &mut Cursor, buffer: &TextBuffer, wm: &WrapMap, up
         cur_visual + 1
     };
 
-    let cpvl = wm.chars_per_visual_line;
-    let desired = cursor.desired_col.unwrap_or(cursor.position.col);
-    let desired_visual_col = desired % cpvl;
+    let desired = cursor
+        .desired_col
+        .unwrap_or_else(|| wm.sticky_col(cursor.position.line, cursor.position.col));
+    let desired_visual_col = desired % wm.chars_per_visual_line();
 
     let (logical_line, wrap_row) = wm.visual_to_logical(target_visual);
-    // line_len_chars already excludes the trailing newline; it matches the
-    // content length WrapMap uses to compute segments.
+    // line_len_chars excludes the trailing newline, as WrapMap's segments do.
+    // It also drops a '\r' before the newline, which WrapMap counts, so the
+    // clamp keeps the caret before that '\r'.
     let content_len = buffer.line_len_chars(logical_line).unwrap_or(0);
-    let seg_start = wrap_row * cpvl;
-    // Only the last segment of a logical line can be shorter than cpvl; clamp
-    // the desired visual column into it. desired_visual_col < cpvl guarantees
-    // we never spill into the next visual row.
-    let seg_end = (seg_start + cpvl).min(content_len);
+    let seg_start = wm.row_start(logical_line, wrap_row);
+    // A segment that isn't its line's last ends where the next one starts,
+    // and a caret at that column is drawn on the next row; clamp to the
+    // segment's last char instead.
+    let seg_last = if wrap_row + 1 < wm.visual_lines_for(logical_line) {
+        wm.row_start(logical_line, wrap_row + 1).saturating_sub(1)
+    } else {
+        content_len
+    };
 
     cursor.position.line = logical_line;
-    cursor.position.col = (seg_start + desired_visual_col).min(seg_end);
+    cursor.position.col = seg_start
+        .saturating_add(desired_visual_col)
+        .min(seg_last)
+        .min(content_len);
     cursor.desired_col = Some(desired);
 }
 
@@ -351,7 +364,7 @@ mod tests {
     fn doc_and_wrap(text: &str, cpvl: usize) -> (Document, WrapMap) {
         let mut doc = Document::new();
         doc.insert_text(text);
-        let wm = WrapMap::build(&doc, cpvl);
+        let wm = WrapMap::build(&doc.buffer, cpvl, false, |_| 1.0);
         (doc, wm)
     }
 
@@ -484,5 +497,71 @@ mod tests {
 
         assert_eq!(doc.cursor.position, Position::new(0, 12));
         assert_eq!(secondary.position, Position::new(0, 15));
+    }
+
+    /// `text` wrapped at 10 cells a row, `'β'` drawn 1.25 cells wide, so a
+    /// row of them holds 8.
+    fn doc_and_measured_wrap(text: &str) -> (Document, WrapMap) {
+        let mut doc = Document::new();
+        doc.insert_text(text);
+        let wm = WrapMap::build(
+            &doc.buffer,
+            10,
+            false,
+            |c| if c == 'β' { 1.25 } else { 1.0 },
+        );
+        (doc, wm)
+    }
+
+    fn moves(doc: &mut Document, wm: &WrapMap, ups: &[bool]) -> Vec<Position> {
+        ups.iter()
+            .map(|&up| {
+                move_cursor_visual(&mut doc.cursor, &doc.buffer, wm, up);
+                doc.cursor.position
+            })
+            .collect()
+    }
+
+    #[test]
+    fn visual_move_down_from_a_line_end_stays_on_the_target_row() {
+        let (mut doc, wm) =
+            doc_and_measured_wrap(&format!("{}\n{}", "a".repeat(9), "β".repeat(30)));
+        doc.cursor.position = Position::new(0, 9);
+
+        move_cursor_visual(&mut doc.cursor, &doc.buffer, &wm, false);
+
+        assert_eq!(doc.cursor.position, Position::new(1, 7));
+    }
+
+    #[test]
+    fn visual_moves_on_measured_rows_keep_the_offset_from_a_later_row() {
+        let (mut doc, wm) = doc_and_measured_wrap(&"β".repeat(30));
+        doc.cursor.position = Position::new(0, 11);
+
+        let visited = moves(&mut doc, &wm, &[false, false, true, true, true]);
+
+        assert_eq!(
+            visited,
+            [19, 27, 19, 11, 3].map(|col| Position::new(0, col))
+        );
+    }
+
+    #[test]
+    fn visual_moves_between_an_ascii_line_and_a_measured_line_come_back_to_the_start() {
+        let (mut doc, wm) =
+            doc_and_measured_wrap(&format!("{}\n{}", "a".repeat(25), "β".repeat(30)));
+        doc.cursor.position = Position::new(1, 11);
+
+        let visited = moves(&mut doc, &wm, &[true, true, false, false]);
+
+        assert_eq!(
+            visited,
+            [
+                Position::new(1, 3),
+                Position::new(0, 23),
+                Position::new(1, 3),
+                Position::new(1, 11),
+            ]
+        );
     }
 }

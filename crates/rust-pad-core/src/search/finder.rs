@@ -294,8 +294,11 @@ impl SearchEngine {
             buffer.replace(mat.start, mat.end, &actual_replacement)?;
         }
 
+        // The cleared list describes no text, so it must never read as
+        // current, even when the replacements left the text unchanged.
         self.matches.clear();
         self.current_match = None;
+        self.last_revision = None;
 
         Ok(count)
     }

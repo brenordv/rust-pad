@@ -24,6 +24,10 @@ pub struct EditorColors {
     pub occurrence_highlight_color: HexColor,
     pub matching_bracket_color: HexColor,
     pub special_char_color: HexColor,
+    /// Underline color for clickable links, when the theme sets one. `None`
+    /// leaves the derived link color in place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_color: Option<HexColor>,
 }
 
 impl Default for EditorColors {
@@ -46,6 +50,7 @@ impl Default for EditorColors {
             occurrence_highlight_color: HexColor::rgba(150, 140, 50, 130),
             matching_bracket_color: HexColor::rgba(190, 170, 70, 120),
             special_char_color: HexColor::rgba(100, 100, 100, 180),
+            link_color: None,
         }
     }
 }
@@ -244,6 +249,7 @@ pub fn builtin_light() -> ThemeDefinition {
             occurrence_highlight_color: HexColor::rgba(255, 210, 80, 80),
             matching_bracket_color: HexColor::rgba(60, 120, 200, 90),
             special_char_color: HexColor::rgba(170, 170, 170, 180),
+            link_color: None,
         },
         ui: UiColors {
             panel_fill: HexColor::rgb(240, 240, 240),
@@ -285,6 +291,7 @@ pub fn sample_wacky() -> ThemeDefinition {
             occurrence_highlight_color: HexColor::rgba(255, 0, 255, 80),
             matching_bracket_color: HexColor::rgba(255, 215, 0, 100),
             special_char_color: HexColor::rgba(255, 105, 180, 180),
+            link_color: None,
         },
         ui: UiColors {
             panel_fill: HexColor::rgb(0, 128, 128),
@@ -330,6 +337,7 @@ pub fn builtin_dusk() -> ThemeDefinition {
             occurrence_highlight_color: HexColor::rgba(200, 175, 110, 100),
             matching_bracket_color: HexColor::rgba(150, 130, 80, 120),
             special_char_color: HexColor::rgba(160, 150, 130, 170),
+            link_color: None,
         },
         ui: UiColors {
             panel_fill: HexColor::rgb(228, 223, 213),
@@ -394,6 +402,7 @@ pub fn aurora_dark() -> ThemeDefinition {
             occurrence_highlight_color: HexColor::rgba(0x2D, 0xD4, 0xBF, 0x33),
             matching_bracket_color: HexColor::rgba(0x2D, 0xD4, 0xBF, 0x5A),
             special_char_color: HexColor::rgba(0x5B, 0x65, 0x72, 0xB4),
+            link_color: None,
         },
         ui: UiColors {
             panel_fill: HexColor::rgb(0x17, 0x1C, 0x24),
@@ -435,6 +444,7 @@ pub fn aurora_light() -> ThemeDefinition {
             occurrence_highlight_color: HexColor::rgba(0x12, 0x89, 0x7B, 0x33),
             matching_bracket_color: HexColor::rgba(0x12, 0x89, 0x7B, 0x5A),
             special_char_color: HexColor::rgba(0x9B, 0xA7, 0xB2, 0xB4),
+            link_color: None,
         },
         ui: UiColors {
             panel_fill: HexColor::rgb(0xEF, 0xF3, 0xF7),
@@ -497,6 +507,7 @@ pub fn graphite_dark() -> ThemeDefinition {
             occurrence_highlight_color: HexColor::rgba(0x2F, 0xE3, 0xAE, 0x33),
             matching_bracket_color: HexColor::rgba(0x2F, 0xE3, 0xAE, 0x5A),
             special_char_color: HexColor::rgba(0x4F, 0x55, 0x60, 0xB4),
+            link_color: None,
         },
         ui: UiColors {
             panel_fill: HexColor::rgb(0x13, 0x15, 0x19),
@@ -557,6 +568,7 @@ pub fn graphite_light() -> ThemeDefinition {
             occurrence_highlight_color: HexColor::rgba(0x11, 0x84, 0x66, 0x33),
             matching_bracket_color: HexColor::rgba(0x11, 0x84, 0x66, 0x5A),
             special_char_color: HexColor::rgba(0xA3, 0xAA, 0xB3, 0xB4),
+            link_color: None,
         },
         ui: UiColors {
             panel_fill: HexColor::rgb(0xF4, 0xF5, 0xF8),
@@ -752,6 +764,24 @@ mod tests {
     }
 
     #[test]
+    fn test_editor_block_without_link_color_leaves_it_unset() {
+        let json = r##"{"bg_color": "#FF0000"}"##;
+
+        let colors: EditorColors = serde_json::from_str(json).unwrap();
+
+        assert_eq!(colors.link_color, None);
+    }
+
+    #[test]
+    fn test_invalid_link_color_fails_the_parse() {
+        let json = r#"{"link_color": "blue"}"#;
+
+        let err = serde_json::from_str::<EditorColors>(json).unwrap_err();
+
+        assert!(err.to_string().contains("invalid hex color: blue"), "{err}");
+    }
+
+    #[test]
     fn test_partial_theme_definition() {
         let json = r#"{"name": "Custom", "dark_mode": true}"#;
         let theme: ThemeDefinition = serde_json::from_str(json).unwrap();
@@ -845,5 +875,20 @@ mod tests {
         let json = serde_json::to_string(&builtin_dark()).unwrap();
         assert!(!json.contains("\"chrome\""));
         assert!(json.contains("\"chrome_style\""));
+    }
+
+    #[test]
+    fn test_builtin_themes_serialize_without_link_color() {
+        let json = serde_json::to_string(&all_builtin_themes()).unwrap();
+
+        assert!(!json.contains("\"link_color\""));
+    }
+
+    #[test]
+    fn test_theme_with_link_color_round_trips() {
+        let mut theme = aurora_dark();
+        theme.editor.link_color = Some(HexColor::rgba(0xAA, 0x11, 0x22, 0x80));
+
+        round_trips(theme);
     }
 }

@@ -6,6 +6,7 @@ use eframe::egui;
 use rust_pad_config::RecentFilesCleanup;
 
 use crate::app::chrome::{self, DialogOptions};
+use crate::single_instance::InstanceRole;
 use crate::tabs::DefaultLineEnding;
 
 use super::App;
@@ -144,6 +145,7 @@ impl App {
             &mut self.show_full_path_in_title,
             "Show full path in title bar",
         );
+        self.settings_single_instance(ui);
 
         ui.add_space(8.0);
         ui.separator();
@@ -197,6 +199,24 @@ impl App {
         });
     }
 
+    /// The single-instance checkbox, with the reason underneath when the
+    /// setting is on but this window doesn't open new launches.
+    fn settings_single_instance(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.instance.saved_setting();
+        let (enabled, note) = match &self.instance {
+            InstanceRole::Standalone | InstanceRole::Accepting(_) => (true, None),
+            InstanceRole::Wanting(reason) => (true, Some(reason.note())),
+            InstanceRole::Closing(_) => (false, None),
+        };
+        let checkbox = egui::Checkbox::new(&mut on, "Open files from new launches in this window");
+        if ui.add_enabled(enabled, checkbox).changed() {
+            self.set_single_instance(on);
+        }
+        if let Some(note) = note {
+            ui.label(egui::RichText::new(note).small().color(egui::Color32::GRAY));
+        }
+    }
+
     fn settings_editor(&mut self, ui: &mut egui::Ui) {
         ui.heading("Editor");
         ui.add_space(4.0);
@@ -204,6 +224,15 @@ impl App {
         ui.checkbox(&mut self.word_wrap, "Word wrap");
         ui.checkbox(&mut self.show_special_chars, "Show special characters");
         ui.checkbox(&mut self.show_line_numbers, "Show line numbers");
+        ui.checkbox(&mut self.clickable_links, "Clickable links");
+        ui.label(
+            egui::RichText::new(
+                "Underlines http:// and https:// links. Ctrl+Click one to open it \
+                 (Cmd+Click on macOS).",
+            )
+            .small()
+            .color(egui::Color32::GRAY),
+        );
 
         ui.add_space(8.0);
         ui.separator();

@@ -11,6 +11,8 @@ use rust_pad_core::line_ops::{self, CaseConversion, SortOptions, SortOrder, Trim
 use super::context_menu::OperationScope;
 use super::App;
 
+use std::cmp::Reverse;
+
 impl App {
     /// Navigates to the next bookmark after the current cursor line.
     pub(crate) fn goto_next_bookmark(&mut self) {
@@ -58,7 +60,7 @@ impl App {
                 return;
             }
             // Sort descending so replacements don't shift earlier offsets
-            ranges.sort_by(|a, b| b.0.cmp(&a.0));
+            ranges.sort_by_key(|r| Reverse(r.0));
 
             let snapshot = doc.snapshot_for_undo();
             let text = doc.buffer.to_string();
