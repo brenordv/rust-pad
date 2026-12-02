@@ -75,12 +75,21 @@ impl App {
     /// save-as dialog. A document whose file is gone from disk, with its
     /// question pending, is kept instead
     /// ([`keep_deleted_file`](App::keep_deleted_file)): written back only when
-    /// nothing at all is at its path.
+    /// nothing at all is at its path. A document whose file another program
+    /// changed, with its question pending, answers it with Keep My Version
+    /// ([`keep_my_version_for_save`](App::keep_my_version_for_save)) once its
+    /// text is encoded, then saves.
     pub(crate) fn save_active(&mut self) {
-        if self.tabs.active_doc().external_change == Some(ExternalChange::Deleted) {
-            self.keep_deleted_file(self.tabs.active, "keep_ctrl_s");
-            return;
-        }
+        let active = self.tabs.active;
+        let question = self.tabs.active_doc().external_change;
+        let answers_file_changed = match question {
+            Some(ExternalChange::Deleted) => {
+                self.keep_deleted_file(active, "keep_ctrl_s");
+                return;
+            }
+            Some(ExternalChange::Modified) => true,
+            None => false,
+        };
         let doc = self.tabs.active_doc();
         if let Some(path) = doc.file_path.clone() {
             let content = match doc.encode_for_save() {
@@ -93,6 +102,14 @@ impl App {
                 }
             };
             let version = doc.content_version;
+            // Before the worker request: the worker may write the file as
+            // soon as it is sent, and Keep My Version records the other
+            // program's file.
+            if answers_file_changed {
+                // Cmd+S and File > Save run this same save, so the Ctrl+S
+                // label covers them too.
+                self.keep_my_version_for_save(active, "keep_mine_ctrl_s");
+            }
 
             // Record our own write up front so the live-file monitor does not
             // mistake this in-flight save for an external change before the

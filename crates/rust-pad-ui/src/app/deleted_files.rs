@@ -1,7 +1,8 @@
 //! Tabs whose file is gone from disk: the File Not Found on Disk prompt
 //! (Keep writes the tab's text back, Discard closes the tab), the input filter
-//! that keeps keys typed for the editor away from it, and the sidebar Delete,
-//! which closes the tabs on what it moves to the trash.
+//! that keeps keys typed for the editor away from it and from File Changed on
+//! Disk, and the sidebar Delete, which closes the tabs on what it moves to the
+//! trash.
 
 use std::path::{Path, PathBuf};
 
@@ -180,13 +181,12 @@ fn dirty_refusal_text(path: &Path, title: &str, count: usize) -> String {
 }
 
 impl App {
-    /// The index of the active tab when its File Not Found on Disk prompt
-    /// shows: its file is gone with the question pending, no other prompt,
-    /// file dialog, Copy Contents confirmation, Settings, About, Help >
-    /// Problems, Go to Line or sidebar name field is open, and no save of its
-    /// path is in flight.
-    pub(crate) fn pending_deleted_prompt_idx(&self) -> Option<usize> {
-        let other_dialog_open = !matches!(self.dialog_state, DialogState::None)
+    /// Whether a prompt, dialog or field other than the two file prompts is
+    /// open: a `dialog_state` prompt, a file dialog, the Copy Contents
+    /// confirmation, Settings, About, Help > Problems, Go to Line or a sidebar
+    /// name field.
+    fn other_prompt_open(&self) -> bool {
+        !matches!(self.dialog_state, DialogState::None)
             || self.io_activity.dialog_open
             || self.pending_copy_contents.is_some()
             || self.settings_open
@@ -195,8 +195,15 @@ impl App {
             || self.go_to_line.visible
             || self.workspace_sidebar.rename_buffer.is_some()
             || self.workspace_sidebar.new_entry.is_some()
-            || self.workspace_sidebar.rename_entry.is_some();
-        if other_dialog_open {
+            || self.workspace_sidebar.rename_entry.is_some()
+    }
+
+    /// The index of the active tab when its File Not Found on Disk prompt
+    /// shows: its file is gone with the question pending, no other prompt,
+    /// dialog or field is open ([`Self::other_prompt_open`]), and no save of
+    /// its path is in flight.
+    pub(crate) fn pending_deleted_prompt_idx(&self) -> Option<usize> {
+        if self.other_prompt_open() {
             return None;
         }
         let idx = self.tabs.active;
@@ -217,14 +224,27 @@ impl App {
         Some(idx)
     }
 
+    /// Whether a prompt about the active tab's file takes the keyboard: File
+    /// Changed on Disk while no other prompt, dialog or field is open, or File
+    /// Not Found on Disk while it shows.
+    fn file_prompt_takes_keys(&self) -> bool {
+        let Some(doc) = self.tabs.documents.get(self.tabs.active) else {
+            return false;
+        };
+        match doc.external_change {
+            Some(ExternalChange::Modified) => !self.other_prompt_open(),
+            Some(ExternalChange::Deleted) => self.pending_deleted_prompt_idx().is_some(),
+            None => false,
+        }
+    }
+
     /// Removes from `raw_input` the presses [`is_navigation_press`] matches,
-    /// for the root viewport, while the File Not Found on Disk prompt shows.
-    /// egui then neither moves focus nor clicks anything with them, and the
-    /// prompt answers only clicks, Ctrl+S and Ctrl+W.
-    pub(crate) fn filter_input_for_deleted_prompt(&self, raw_input: &mut egui::RawInput) {
-        if raw_input.viewport_id == egui::ViewportId::ROOT
-            && self.pending_deleted_prompt_idx().is_some()
-        {
+    /// for the root viewport, while a prompt about the active tab's file takes
+    /// the keyboard ([`Self::file_prompt_takes_keys`]). egui then neither
+    /// moves focus nor clicks anything with them, and the prompt answers only
+    /// clicks, Ctrl+S and Ctrl+W.
+    pub(crate) fn filter_input_for_file_prompts(&self, raw_input: &mut egui::RawInput) {
+        if raw_input.viewport_id == egui::ViewportId::ROOT && self.file_prompt_takes_keys() {
             drop_navigation_presses(&mut raw_input.events);
         }
     }

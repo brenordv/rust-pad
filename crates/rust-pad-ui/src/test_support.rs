@@ -1,9 +1,12 @@
 //! Helpers shared by the crate's tests.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use rust_pad_core::document::ExternalChange;
 use uuid::Uuid;
 
+use crate::app::App;
 use crate::tabs::TabManager;
 
 /// Writes "on disk" to `name` in `dir`, opens it in a new tab manager and
@@ -19,6 +22,29 @@ pub(crate) fn edited_file(dir: &Path, name: &str) -> (TabManager, PathBuf) {
     tabs.open_file(&path).unwrap();
     tabs.active_doc_mut().insert_text("edited ");
     (tabs, path)
+}
+
+/// Writes "on disk" to `name` in `dir`, opens it as a new active tab of `app`
+/// and types "edited " at its start, then writes "changed on disk" to the
+/// file and gives the tab a pending File Changed on Disk question. Returns the
+/// tab's index, the file's path and the changed file's modification time.
+///
+/// # Panics
+///
+/// Panics if the file can't be written, opened or read.
+pub(crate) fn changed_file_tab(
+    app: &mut App,
+    dir: &Path,
+    name: &str,
+) -> (usize, PathBuf, SystemTime) {
+    let path = dir.join(name);
+    std::fs::write(&path, "on disk").unwrap();
+    app.tabs.open_file(&path).unwrap();
+    app.tabs.active_doc_mut().insert_text("edited ");
+    std::fs::write(&path, "changed on disk").unwrap();
+    let on_disk = std::fs::metadata(&path).unwrap().modified().unwrap();
+    app.tabs.active_doc_mut().external_change = Some(ExternalChange::Modified);
+    (app.tabs.active, path, on_disk)
 }
 
 /// Publishes `body` into a launch-request `inbox` the way a launch does,
@@ -72,6 +98,30 @@ pub(crate) fn command_modifiers() -> egui::Modifiers {
         mac_cmd: cfg!(target_os = "macos"),
         command: true,
         ..egui::Modifiers::NONE
+    }
+}
+
+/// Returns a press of `key` with `modifiers` held; `repeat` marks it as a
+/// key-repeat press.
+pub(crate) fn key(key: egui::Key, modifiers: egui::Modifiers, repeat: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers,
+    }
+}
+
+/// Returns one frame's input for an 800 by 600 screen carrying `events`.
+pub(crate) fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(800.0, 600.0),
+        )),
+        events,
+        ..Default::default()
     }
 }
 

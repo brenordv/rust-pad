@@ -9,7 +9,9 @@ use super::*;
 use crate::app::file_ops::CloseScope;
 use crate::app::tests::test_app;
 use crate::io_worker::{IoResponse, PendingSave, SaveAsContext};
-use crate::test_support::{command_modifiers, logged_count, run_headless};
+use crate::test_support::{
+    changed_file_tab, command_modifiers, key, logged_count, raw_input, run_headless,
+};
 
 /// Opens a file named `name` in `dir` as a new active tab of `app`, types
 /// into it when `edited`, deletes the file, and flags the tab Deleted.
@@ -26,36 +28,15 @@ fn flagged_tab(app: &mut App, dir: &Path, name: &str, edited: bool) -> (usize, P
     (app.tabs.active, path)
 }
 
-fn key(key: egui::Key, modifiers: egui::Modifiers, repeat: bool) -> egui::Event {
-    egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat,
-        modifiers,
-    }
-}
-
 fn press(k: egui::Key) -> egui::Event {
     key(k, egui::Modifiers::NONE, false)
-}
-
-fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
-    egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(800.0, 600.0),
-        )),
-        events,
-        ..Default::default()
-    }
 }
 
 /// One frame of `app`'s deleted-file prompt, with `events` passed through
 /// the app's input filter first, as eframe's input hook does.
 fn prompt_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
     let mut raw = raw_input(events);
-    app.filter_input_for_deleted_prompt(&mut raw);
+    app.filter_input_for_file_prompts(&mut raw);
     run_headless(ctx, raw, |ui| app.show_deleted_file_prompt(ui.ctx()));
 }
 
@@ -142,23 +123,143 @@ fn the_input_filter_works_only_while_the_prompt_would_show() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = test_app();
     let mut idle = raw_input(vec![press(egui::Key::Enter)]);
-    app.filter_input_for_deleted_prompt(&mut idle);
+    app.filter_input_for_file_prompts(&mut idle);
     flagged_tab(&mut app, dir.path(), "filter-gate.txt", false);
     let mut child = raw_input(vec![press(egui::Key::Enter)]);
     child.viewport_id = egui::ViewportId::from_hash_of("child");
-    app.filter_input_for_deleted_prompt(&mut child);
+    app.filter_input_for_file_prompts(&mut child);
     app.settings_open = true;
     let mut gated = raw_input(vec![press(egui::Key::Enter)]);
-    app.filter_input_for_deleted_prompt(&mut gated);
+    app.filter_input_for_file_prompts(&mut gated);
     app.settings_open = false;
     let mut shown = raw_input(vec![press(egui::Key::Enter)]);
 
-    app.filter_input_for_deleted_prompt(&mut shown);
+    app.filter_input_for_file_prompts(&mut shown);
 
     assert_eq!(idle.events.len(), 1);
     assert_eq!(child.events.len(), 1);
     assert_eq!(gated.events.len(), 1);
     assert!(shown.events.is_empty());
+}
+
+// ── the input filter under File Changed on Disk ───────────────
+
+#[test]
+fn the_input_filter_takes_keys_for_file_changed_only_while_nothing_else_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    let mut no_question = raw_input(vec![press(egui::Key::Enter)]);
+    app.filter_input_for_file_prompts(&mut no_question);
+    let (idx, _path, _) = changed_file_tab(&mut app, dir.path(), "filter-file-changed.txt");
+    app.dialog_state = DialogState::ConfirmClose {
+        idx,
+        scope: CloseScope::Tab,
+    };
+    let mut under_unsaved_changes = raw_input(vec![press(egui::Key::Enter)]);
+    app.filter_input_for_file_prompts(&mut under_unsaved_changes);
+    app.dialog_state = DialogState::None;
+    let mut alone = raw_input(vec![press(egui::Key::Enter)]);
+
+    app.filter_input_for_file_prompts(&mut alone);
+
+    assert_eq!(no_question.events.len(), 1);
+    assert_eq!(under_unsaved_changes.events.len(), 1);
+    assert!(alone.events.is_empty());
+}
+
+#[test]
+fn typed_keys_reach_nothing_while_file_changed_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    let (idx, _path, _) = changed_file_tab(&mut app, dir.path(), "typed-file-changed.txt");
+    let mut harness = full_app_harness(app);
+    let focused_before = harness.ctx.memory(|m| m.focused());
+    let shift_tab = key(egui::Key::Tab, egui::Modifiers::SHIFT, false);
+    let typed = [
+        shift_tab.clone(),
+        shift_tab,
+        press(egui::Key::Enter),
+        press(egui::Key::Tab),
+        press(egui::Key::Space),
+        press(egui::Key::ArrowUp),
+        press(egui::Key::ArrowLeft),
+        press(egui::Key::Home),
+        press(egui::Key::End),
+        key(egui::Key::Enter, egui::Modifiers::ALT, false),
+    ];
+
+    type_one_per_frame(&mut harness, typed);
+
+    let doc = &harness.state().tabs.documents[idx];
+    assert_eq!(doc.buffer.to_string(), "edited on disk");
+    assert!(doc.modified);
+    assert_eq!(doc.external_change, Some(ExternalChange::Modified));
+    assert_eq!(harness.ctx.memory(|m| m.focused()), focused_before);
+}
+
+#[test]
+fn enter_that_confirms_a_sidebar_name_field_answers_no_file_changed_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    let (idx, _path, _) = changed_file_tab(&mut app, dir.path(), "sidebar-enter-changed.txt");
+    app.workspace_sidebar.visible = true;
+    app.workspace_sidebar.workspace_name = "Work".to_string();
+    app.workspace_sidebar.rename_buffer = Some("Work".to_string());
+    let mut harness = full_app_harness(app);
+    harness.step();
+
+    type_one_per_frame(&mut harness, [press(egui::Key::Enter)]);
+
+    let app = harness.state();
+    let doc = &app.tabs.documents[idx];
+    assert_eq!(app.workspace_sidebar.rename_buffer, None);
+    assert_eq!(doc.buffer.to_string(), "edited on disk");
+    assert!(doc.modified);
+    assert_eq!(doc.external_change, Some(ExternalChange::Modified));
+}
+
+#[test]
+fn a_click_on_reload_answers_file_changed_with_the_file_on_disk() {
+    crate::problem_log::init_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    let (idx, _path, _) = changed_file_tab(&mut app, dir.path(), "click-reload.txt");
+    let mut harness = full_app_harness(app);
+    let baseline = crate::problem_log::snapshot_record_count();
+
+    harness.get_by_label("Reload").click();
+    harness.step();
+
+    let doc = &harness.state().tabs.documents[idx];
+    assert_eq!(doc.buffer.to_string(), "changed on disk");
+    assert!(!doc.modified);
+    assert_eq!(doc.external_change, None);
+    assert_eq!(
+        logged_count(baseline, "Saving 'click-reload.txt' kept your version"),
+        0
+    );
+}
+
+#[test]
+fn a_click_on_keep_my_version_answers_file_changed_with_the_tab_text() {
+    crate::problem_log::init_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    let (idx, _path, _) = changed_file_tab(&mut app, dir.path(), "click-keep-mine.txt");
+    let mut harness = full_app_harness(app);
+    let baseline = crate::problem_log::snapshot_record_count();
+
+    harness.get_by_label("Keep My Version").click();
+    harness.step();
+
+    let doc = &harness.state().tabs.documents[idx];
+    assert_eq!(doc.buffer.to_string(), "edited on disk");
+    assert!(doc.modified);
+    assert_eq!(doc.external_change, None);
+    assert_eq!(
+        logged_count(baseline, "Saving 'click-keep-mine.txt' kept your version"),
+        0
+    );
 }
 
 // ── Keep ───────────────────────────────────────────────────────
@@ -187,7 +288,7 @@ fn type_one_per_frame<const N: usize>(
     for event in events {
         let mut raw = harness.input().clone();
         raw.events.push(event);
-        harness.state().filter_input_for_deleted_prompt(&mut raw);
+        harness.state().filter_input_for_file_prompts(&mut raw);
         *harness.input_mut() = raw;
         harness.step();
     }

@@ -264,7 +264,12 @@ impl TabManager {
                 modified = doc.modified,
                 "Tab closed with its missing-file question open"
             ),
-            Some(ExternalChange::Modified) | None => {}
+            Some(ExternalChange::Modified) => tracing::info!(
+                file = %doc.title,
+                modified = doc.modified,
+                "Tab closed with its file-changed question open"
+            ),
+            None => {}
         }
 
         if self.documents.len() <= 1 {

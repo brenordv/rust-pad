@@ -46,6 +46,12 @@
   Delete is refused while one of those tabs has unsaved changes or another prompt is open. On Linux and macOS, Keep
   gives the new file the permissions rust-pad last saw on the deleted one (when it opened, reloaded or saved it, or
   you chose Keep My Version), less what the umask removes, or makes it readable only by you when none are on record.
+- **Typing can no longer answer the File Changed on Disk prompt.** The prompt opens on its own when another program
+  changes an open file, and from the keyboard a Tab or Shift+Tab could reach its Reload button, so the next Space or
+  Enter reloaded the tab and lost its unsaved changes. Its buttons now take clicks only, like the File Not Found on
+  Disk prompt's. From the keyboard, Ctrl+S (Cmd+S on macOS) keeps your version and saves it, which now also closes the
+  question and adds a Help > Problems entry (before, the save went through and the question stayed open), and Ctrl+W
+  closes the tab, asking first when it has unsaved changes.
 - **The files behind unsaved tabs and Help > Problems are private from the start.** On Linux and macOS, the files that
   keep unsaved tabs, Help > Problems, saved workspaces, and each file's scroll and cursor position were created
   readable by other accounts and made private a moment later. In a folder other accounts can open, such as the folder
