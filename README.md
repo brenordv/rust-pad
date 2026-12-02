@@ -101,6 +101,7 @@ simple, stable, and fast as possible.
 - **Live file monitoring** (`tail -f mode`): auto-refresh when file changes on disk
 - **External change detection**: for any open document (not just live-monitored ones), a modification on disk prompts a dialog to reload or keep your version
 - **Auto-save** for file-backed documents (configurable interval)
+- **Saves write in place** (known limits): a save writes over the file at the tab's path and follows a symlink there, so the file keeps its owner, permissions, hard links and attributes. In a folder another account on the same computer can write to, that account could swap the file for a link or a file of its own before you save, and the save would write your text into it. Keep private files in folders only you can write to. If a save fails partway (a full disk, a dropped network share), the file on disk can be left cut short. The tab keeps your text and a failed save never marks it saved, so save again once the cause is fixed
 - **Async file I/O**: file dialogs, reads, and writes run on background threads with a status bar spinner, so the UI stays responsive
 - **File size validation**: configurable size limit (default 512 MB) prevents out-of-memory crashes from opening very large files. Applied to all open paths (dialogs, recent files, CLI, session restore, live monitoring)
 - **UTF-16 odd-byte validation**: truncated or malformed UTF-16 files are rejected with a clear error instead of silently dropping the last byte
